@@ -1,6 +1,6 @@
 # 安装 agent-docs-init 技能（给 agent 读）
 
-把下面这句话发给任意 agent（Claude Code、Codex、Cursor、Gemini CLI、Copilot、OpenCode……）即可：
+把下面这句话发给任意 agent（Claude Code、Antigravity、Codex、Cursor、Gemini CLI、Copilot、OpenCode……）即可：
 
 ```
 按 https://raw.githubusercontent.com/YuuseiP/agent-docs/main/INSTALL.md 的说明，把 agent-docs-init 技能安装到你自己的用户级技能目录。
@@ -22,6 +22,7 @@
 | 你是 | `--to` 取值 | 技能目录 |
 |---|---|---|
 | Claude Code | `claude` | `~/.claude/skills` |
+| Antigravity | `antigravity` | `~/.gemini/config/skills` |
 | Codex、Cursor、Gemini CLI、OpenCode、Copilot 的新版本 | `agents` | `~/.agents/skills`（多家共读的标准位置） |
 | 只认自家目录的旧版本 | `codex` / `gemini` / `copilot` / `cursor` / `opencode` | `~/.codex/skills`、`~/.gemini/skills`、`~/.copilot/skills`、`~/.cursor/skills`、`~/.config/opencode/skills` |
 | 都不是 | 用 `--dir` | 你的工具文档里写的用户级技能目录 |

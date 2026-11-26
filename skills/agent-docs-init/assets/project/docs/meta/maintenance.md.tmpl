@@ -13,7 +13,7 @@
 | 阶段、下一步、待拍板项变了 | `docs/state/STATE.md` | **覆盖**，≤ 60 行 |
 | 有以后要追溯的过程（实测数字、放弃的方案、踩的坑、用户原话） | `docs/state/journal/YYYY-MM-DD-主题.md` + 登记 | 写结论和依据，不写流水账 |
 | 产出了新的权威知识 | 对应的权威文档 | 升版本号 |
-| 新增 / 移动 / 作废了文档 | 所在目录的 INDEX；新目录登记到 AGENTS.md | 写"何时读"，不写摘要 |
+| 新增 / 移动 / 作废了文档 | 所在目录的 INDEX；新目录登记到 AGENTS.md | 写"何时读"，不写摘要；INDEX 接近 40 行时把旧日志等折叠进 `archive-*.md`（或子目录 `INDEX.md`）并在父 INDEX 登记该归档文件 |
 | 用户个人偏好、跨项目习惯 | agent 的私有记忆 | 不进文档 |
 
 ## 3. 不写什么
@@ -26,5 +26,5 @@
 
 ## 5. 版本与恢复
 
-文档不进主 git，由 `.agentdocs.git` 快照：Claude Code 每回合结束自动快照，主仓库每次 commit 也会快照，其他工具在收尾时手动 snapshot。
+文档不进主 git，由 `.agentdocs.git` 快照：Claude Code / Antigravity 每回合结束自动快照，主仓库每次 commit 也会快照，其他工具在收尾时手动 snapshot。
 `python {{tool}} log 路径` 看历史，`restore 路径 [版本]` 恢复（恢复前会自动保存当前内容）。

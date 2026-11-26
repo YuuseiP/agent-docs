@@ -70,6 +70,11 @@ class Project(unittest.TestCase):
         self.assertEqual(self.tool("check").returncode, 0)
         settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(set(settings["hooks"]), {"SessionStart", "Stop"})
+        agy_hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("agent-docs", agy_hooks)
+        self.assertEqual(set(agy_hooks["agent-docs"]), {"SessionStart", "Stop"})
+        self.assertIn("hook antigravity session-start", agy_hooks["agent-docs"]["SessionStart"][0]["command"])
+        self.assertIn("hook antigravity stop", agy_hooks["agent-docs"]["Stop"][0]["command"])
         self.assertIn("hook git pre-commit", (self.root / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8"))
 
     def test_init_from_copy_refused(self):
@@ -121,6 +126,63 @@ class Project(unittest.TestCase):
         self.assertEqual(self.tool("hook", "claude", "stop", input="{}").stdout, "")
         self.assertIn("Claude Code 回合结束", self.doc_log())
 
+    # ---------------------------------------------------------------- Antigravity
+    def test_antigravity_session_start(self):
+        out = self.tool("hook", "antigravity", "session-start", input="{}").stdout
+        out.encode("ascii")  # 必须是纯 ASCII（Windows 管道可能按 GBK 解码）
+        steps = json.loads(out)["injectSteps"]
+        self.assertEqual(len(steps), 1)
+        ctx = steps[0]["systemMessage"]["systemMessage"]
+        self.assertIn("项目当前状态", ctx)
+        # 没有 STATE.md 时也返回合法 JSON
+        (self.root / "docs" / "state" / "STATE.md").unlink()
+        empty = self.tool("hook", "antigravity", "session-start", input="{}").stdout
+        self.assertEqual(json.loads(empty), {})
+
+    def test_antigravity_stop_blocks_then_releases(self):
+        self.break_docs()
+        out = self.tool("hook", "antigravity", "stop",
+                        input=json.dumps({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True})).stdout
+        out.encode("ascii")
+        data = json.loads(out)
+        self.assertEqual(data["decision"], "continue")
+        self.assertIn("docs/nope.md", data["reason"])
+        # continuationActive=True 时不再拦，防死循环
+        rel = json.loads(self.tool("hook", "antigravity", "stop",
+                                   input=json.dumps({"continuationActive": True, "terminationReason": "NO_TOOL_CALL"})).stdout)
+        self.assertNotEqual(rel["decision"], "continue")
+        # 用户取消或后台任务未结束时不拦
+        for payload in [{"terminationReason": "USER_CANCELED"},
+                        {"terminationReason": "ERROR"},
+                        {"terminationReason": "NO_TOOL_CALL", "fullyIdle": False}]:
+            res = json.loads(self.tool("hook", "antigravity", "stop", input=json.dumps(payload)).stdout)
+            self.assertNotEqual(res["decision"], "continue", payload)
+
+    def test_antigravity_stop_snapshots(self):
+        with open(self.root / "docs" / "state" / "STATE.md", "a", encoding="utf-8") as f:
+            f.write("z\n")
+        res = json.loads(self.tool("hook", "antigravity", "stop",
+                                   input=json.dumps({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True})).stdout)
+        self.assertNotEqual(res["decision"], "continue")
+        self.assertIn("Antigravity 回合结束", self.doc_log())
+        # 续跑修好文档后仍自动快照
+        with open(self.root / "docs" / "state" / "STATE.md", "a", encoding="utf-8") as f:
+            f.write("fixed\n")
+        res2 = json.loads(self.tool("hook", "antigravity", "stop",
+                                    input=json.dumps({"continuationActive": True, "terminationReason": "NO_TOOL_CALL"})).stdout)
+        self.assertNotEqual(res2["decision"], "continue")
+        self.assertEqual(self.doc_log().count("Antigravity 回合结束"), 2)
+
+    def test_antigravity_command_runs_from_agents_dir(self):
+        """Antigravity 执行 hook 时 cwd 是 hooks.json 所在目录（.agents/），验证生成的命令可直接运行。"""
+        hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+        cmd = hooks["agent-docs"]["SessionStart"][0]["command"]
+        r = subprocess.run(cmd, cwd=self.root / ".agents", input="{}", shell=True,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV)
+        self.assertEqual(r.returncode, 0, f"{cmd} 失败：\n{r.stdout}\n{r.stderr}")
+        ctx = json.loads(r.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("项目当前状态", ctx)
+
     # ---------------------------------------------------------------- restore / sync
     def test_restore(self):
         p = self.root / "AGENTS.md"
@@ -137,12 +199,23 @@ class Project(unittest.TestCase):
         s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": 'python "$CLAUDE_PROJECT_DIR/.agents/agentdocs/agentdocs.py" hook-stop'}]},
                               {"hooks": [{"type": "command", "command": "echo mine"}]}]
         sp.write_text(json.dumps(s), encoding="utf-8")
+        # 同时在 .agents/hooks.json 里放一个用户自己的 hook 和旧版 agent-docs，验证 sync 幂等且不破坏用户配置
+        hp = self.root / ".agents" / "hooks.json"
+        hdata = json.loads(hp.read_text(encoding="utf-8"))
+        hdata["my-lint"] = {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "echo lint"}]}]}
+        hdata["agent-docs"] = {"Stop": [{"type": "command", "command": "python old.py"}]}
+        hp.write_text(json.dumps(hdata), encoding="utf-8")
         for _ in range(2):
             sh([sys.executable, str(TOOL), "-C", str(self.root), "sync"], self.root)
         cmds = [h["command"] for g in json.loads(sp.read_text(encoding="utf-8"))["hooks"]["Stop"] for h in g["hooks"]]
         self.assertEqual(sum("agentdocs" in c for c in cmds), 1)
         self.assertIn("echo mine", cmds)
         self.assertTrue(any(c.endswith("hook claude stop") for c in cmds))
+        agy = json.loads(hp.read_text(encoding="utf-8"))
+        self.assertIn("my-lint", agy)
+        self.assertEqual(len(agy["agent-docs"]["SessionStart"]), 1)
+        self.assertEqual(len(agy["agent-docs"]["Stop"]), 1)
+        self.assertTrue(agy["agent-docs"]["Stop"][0]["command"].endswith("hook antigravity stop"))
 
     def test_legacy_commands_still_work(self):
         self.assertEqual(self.tool("hook-stop", input="{}").returncode, 0)
@@ -155,6 +228,45 @@ class Project(unittest.TestCase):
         r = sh([sys.executable, str(TOOL), "-C", str(self.root), "sync"], self.root)
         self.assertIn("未覆盖", r.stdout)
         self.assertEqual(self.copy.read_text(encoding="utf-8"), newer)
+
+    def test_check_ignores_unmanaged_dirs_and_checks_docs_data(self):
+        cap = self.root / "captures" / "scraped.md"
+        cap.parent.mkdir(parents=True)
+        cap.write_text("[bad](nope.md)\n", encoding="utf-8")
+        self.assertEqual(self.tool("check").returncode, 0)
+
+        data_dir = self.root / "docs" / "data"
+        data_dir.mkdir(parents=True)
+        (data_dir / "INDEX.md").write_text("# data\n\n- [spec](spec.md)\n", encoding="utf-8")
+        (data_dir / "spec.md").write_text("[bad](missing.md)\n", encoding="utf-8")
+        with open(self.root / "AGENTS.md", "a", encoding="utf-8") as f:
+            f.write("\n- [docs/data/INDEX.md](docs/data/INDEX.md)\n")
+        r = self.tool("check", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("docs/data/spec.md", r.stdout)
+
+    def test_check_archive_subindex(self):
+        jdir = self.root / "docs" / "state" / "journal"
+        jdir.mkdir(parents=True)
+        (jdir / "2026-11-01-old.md").write_text("# old\n", encoding="utf-8")
+        archive = jdir / "archive-2026-11.md"
+        lines = ["# 2026-11 归档\n", "\n", "- [old](2026-11-01-old.md)\n"] + [f"- padding {i}\n" for i in range(45)]
+        archive.write_text("".join(lines), encoding="utf-8")
+
+        r = self.tool("check", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("archive-2026-11.md", r.stdout)
+
+        idx = self.root / "docs" / "state" / "INDEX.md"
+        idx.write_text(idx.read_text(encoding="utf-8") + "\n- [2026-11 归档](journal/archive-2026-11.md)\n", encoding="utf-8")
+        self.assertEqual(self.tool("check").returncode, 0)
+
+        (jdir / "2026-11-02-hidden.md").write_text("# hidden\n", encoding="utf-8")
+        state = self.root / "docs" / "state" / "STATE.md"
+        state.write_text(state.read_text(encoding="utf-8") + "\n- [hidden](journal/2026-11-02-hidden.md)\n", encoding="utf-8")
+        r2 = self.tool("check", check=False)
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("未登记：docs/state/journal/2026-11-02-hidden.md", r2.stdout)
 
 
 class Skill(unittest.TestCase):
@@ -222,13 +334,32 @@ class Skill(unittest.TestCase):
         self.assertTrue((root / "AGENTS.md").exists())
         self.assertEqual(self.run_tool(root / ".agents" / "agentdocs" / "agentdocs.py", "check").returncode, 0)
         # 装好的那份也能再往别处装
-        self.run_tool(installed, "install-skill", "--to", "gemini")
+        self.run_tool(installed, "install-skill", "--to", "gemini,antigravity")
         self.assertTrue((self.home / ".gemini" / "skills" / "agent-docs-init" / "SKILL.md").exists())
+        self.assertTrue((self.home / ".gemini" / "config" / "skills" / "agent-docs-init" / "SKILL.md").exists())
 
     def test_legacy_entry_point(self):
         """老用法 python <agent-docs>/agentdocs.py 仍然能用。"""
         self.assertEqual(self.run_tool(SHIM, "version").stdout.strip(),
                          self.run_tool(TOOL, "version").stdout.strip())
+
+    def test_install_updates_junction_or_symlink_target(self):
+        lib = self.tmp / "lib" / "agent-docs-init"
+        lib.mkdir(parents=True)
+        (lib / "SKILL.md").write_text("---\nname: agent-docs-init\ndescription: 0.2 版\n---\n", encoding="utf-8")
+        linked_dir = self.tmp / "linked_skills"
+        linked_dir.mkdir(parents=True)
+        link = linked_dir / "agent-docs-init"
+        if sys.platform == "win32":
+            sh(["cmd", "/c", "mklink", "/J", str(link), str(lib)], self.tmp)
+        else:
+            os.symlink(lib, link, target_is_directory=True)
+        r = self.run_tool(TOOL, "install-skill", "--dir", str(linked_dir))
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(link.is_symlink() or (hasattr(link, "is_junction") and link.is_junction()))
+        self.assertTrue((lib / "scripts" / "agentdocs.py").exists())
+        version = re.search(r'^VERSION = "([^"]+)"', TOOL.read_text(encoding="utf-8"), re.M).group(1)
+        self.assertEqual(self.run_tool(lib / "scripts" / "agentdocs.py", "version").stdout.strip(), version)
 
 
 if __name__ == "__main__":

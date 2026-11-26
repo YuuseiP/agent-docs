@@ -38,7 +38,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = Path(__file__).resolve()
 TOOL_REL = ".agents/agentdocs/agentdocs.py"
 SKILL_NAME = "agent-docs-init"
@@ -50,6 +50,7 @@ TEMPLATES = SKILL_DIR / "assets" / "project"        # 只有技能包里的本�
 SKILL_TARGETS = {
     "claude": ("~/.claude/skills", "Claude Code（Cursor、OpenCode、Copilot 也会读）"),
     "agents": ("~/.agents/skills", "跨工具标准位置：Codex、Cursor、Gemini CLI、OpenCode、Copilot"),
+    "antigravity": ("~/.gemini/config/skills", "Antigravity"),
     "codex": ("~/.codex/skills", "旧版 Codex"),
     "gemini": ("~/.gemini/skills", "Gemini CLI"),
     "copilot": ("~/.copilot/skills", "GitHub Copilot"),
@@ -61,7 +62,7 @@ DEFAULT_SKILL_TARGETS = ["claude", "agents"]
 CORE_MANAGED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs", ".agents"]
 CORE_IGNORE = ["/AGENTS.md", "/CLAUDE.md", "/GEMINI.md", "/docs/", "/.agents/", "/.agentdocs.git/"]
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
-SKIP_DIRS = {".git", ".agentdocs.git", "data", "node_modules", ".venv", "venv", "worktrees"}
+SKIP_DIRS = {".git", ".agentdocs.git", "node_modules", ".venv", "venv", "worktrees"}
 LIMITS = {"AGENTS.md": 80, "docs/state/STATE.md": 60}
 INDEX_LIMIT = 40
 
@@ -219,6 +220,53 @@ class ClaudeCode(Harness):
         return 2
 
 
+# ---------------------------------------------------------------- Antigravity
+
+@register
+class Antigravity(Harness):
+    name = "antigravity"
+    summary = "Antigravity：SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照"
+    # .agents/hooks.json 已在 CORE_MANAGED 的 .agents 与 CORE_IGNORE 的 /.agents/ 下
+    EVENTS = {"SessionStart": "session-start", "Stop": "stop"}
+    HOOK_NAME = "agent-docs"
+
+    def install(self, root: Path) -> str:
+        hp = root / ".agents" / "hooks.json"
+        hooks = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
+        # Antigravity 的 hooks.json 顶层按 hook 名分块；只覆写 agent-docs 这一块，保留用户的其他 hook。
+        # 执行时的工作目录是 hooks.json 所在目录（.agents/），因此相对路径从 ../ 回到项目根。
+        hooks[self.HOOK_NAME] = {
+            event: [{"type": "command", "command": hook_command("../", self.name, sub), "timeout": 60}]
+            for event, sub in self.EVENTS.items()
+        }
+        write_text(hp, json.dumps(hooks, ensure_ascii=False, indent=2) + "\n")
+        return ".agents/hooks.json（SessionStart、Stop）"
+
+    def handle(self, event: str, root: Path, payload: dict) -> int:
+        # 输出一律 ASCII 转义：Windows 上 hook 的管道可能按 GBK 解码
+        if event == "session-start":
+            ctx = state_context(root)
+            if ctx:
+                print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": ctx}}]}))
+            else:
+                print("{}")
+            return 0
+        if event == "stop":
+            reason_code = payload.get("terminationReason")
+            if (reason_code and reason_code != "NO_TOOL_CALL") or payload.get("fullyIdle") is False:
+                print(json.dumps({"decision": "allow"}))
+                return 0
+            errors = guard(root, f"auto: Antigravity 回合结束 {date.today().isoformat()}")
+            if errors and not payload.get("continuationActive"):
+                reason = "agent-docs 文档检查未通过，按 AGENTS.md §4 修好再结束：\n" + "\n".join("- " + e for e in errors)
+                print(json.dumps({"decision": "continue", "reason": reason}))
+                return 0
+            print(json.dumps({"decision": "allow"}))
+            return 0
+        print(f"antigravity：未知事件 {event}", file=sys.stderr)
+        return 2
+
+
 # ---------------------------------------------------------------- git（兜底：任何会 commit 的工具和人）
 
 @register
@@ -274,13 +322,50 @@ def install_hooks(root: Path, only: list[str] | None = None) -> None:
 # ================================================================ check
 
 def iter_md(root: Path) -> list[Path]:
-    return sorted(p for p in root.rglob("*.md")
-                  if not any(part in SKIP_DIRS for part in p.relative_to(root).parts))
+    found: set[Path] = set()
+    for rel in managed():
+        target = root / rel
+        if target.is_file() and target.suffix == ".md":
+            found.add(target)
+        elif target.is_dir():
+            for p in target.rglob("*.md"):
+                if not any(part in SKIP_DIRS for part in p.relative_to(target).parts):
+                    found.add(p)
+    return sorted(found)
 
 
 def strip_code(text: str) -> str:
     text = re.sub(r"```.*?```", "", text, flags=re.S)
     return re.sub(r"`[^`\n]*`", "", text)
+
+
+def _is_sub_index(p: Path) -> bool:
+    stem = p.stem.lower()
+    return stem == "index" or stem.startswith("archive")
+
+
+def _collect_registered(area: Path, index: Path) -> set[Path]:
+    area_resolved = area.resolve()
+    registered: set[Path] = set()
+    visited: set[Path] = set()
+    queue: list[Path] = [index.resolve()]
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited or not cur.is_file():
+            continue
+        visited.add(cur)
+        for target in LINK_RE.findall(strip_code(cur.read_text(encoding="utf-8"))):
+            if re.match(r"^[a-z]+:", target) or target.startswith("#"):
+                continue
+            path_str = target.split("#", 1)[0]
+            if not path_str:
+                continue
+            resolved = (cur.parent / path_str).resolve()
+            if resolved == area_resolved or area_resolved in resolved.parents:
+                registered.add(resolved)
+                if resolved.is_file() and resolved.suffix == ".md" and _is_sub_index(resolved) and resolved not in visited:
+                    queue.append(resolved)
+    return registered
 
 
 def check(root: Path) -> list[str]:
@@ -304,9 +389,10 @@ def check(root: Path) -> list[str]:
         if f"docs/{area.name}/" not in agents:
             errors.append(f"AGENTS.md 路由表未提到 docs/{area.name}/")
         index_text = index.read_text(encoding="utf-8")
+        registered = _collect_registered(area, index)
         for md in sorted(area.rglob("*.md")):
-            rel = md.relative_to(area).as_posix()
-            if md != index and f"]({rel}" not in index_text:
+            if md != index and md.resolve() not in registered:
+                rel = md.relative_to(area).as_posix()
                 errors.append(f"未登记：docs/{area.name}/{rel} 不在 docs/{area.name}/INDEX.md")
         n = len(index_text.splitlines())
         if n > INDEX_LIMIT:
@@ -491,22 +577,30 @@ def is_our_skill(d: Path) -> bool:
     return re.search(rf"^name:\s*{re.escape(SKILL_NAME)}\s*$", head, re.M) is not None
 
 
+def is_link(p: Path) -> bool:
+    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+
+
 def copy_skill(skills_dir: Path) -> str:
     """把整个技能包复制到 skills_dir/agent-docs-init；已有的旧版（包括 0.2 只有一个 SKILL.md 的）整体替换。"""
     dst = skills_dir / SKILL_NAME
-    if dst.exists() and dst.resolve() == SKILL_DIR.resolve():
+    if is_link(dst) and not dst.exists():
+        dst.unlink()
+    target = dst.resolve() if (dst.exists() and is_link(dst)) else dst
+    if target.exists() and target.resolve() == SKILL_DIR.resolve():
         return f"{dst}：就是这份本体，跳过"
-    if dst.exists() and not is_our_skill(dst):
+    if target.exists() and not is_our_skill(target):
         return f"{dst}：已有同名的别的技能，未覆盖"
-    if dst.exists():
-        installed = dst / "scripts" / "agentdocs.py"
+    if target.exists():
+        installed = target / "scripts" / "agentdocs.py"
         if installed.exists():
             m = re.search(r'^VERSION = "([^"]+)"', installed.read_text(encoding="utf-8"), re.M)
             if m and parse_version(m.group(1)) > parse_version(VERSION):
                 return f"{dst}：已装的是更新的 {m.group(1)}，未覆盖"
-        shutil.rmtree(dst)
-    shutil.copytree(SKILL_DIR, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    return f"{dst}（{VERSION}）"
+        shutil.rmtree(target)
+    shutil.copytree(SKILL_DIR, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    suffix = f" -> {target}" if target != dst else ""
+    return f"{dst}{suffix}（{VERSION}）"
 
 
 def install_skill(targets: list[str] | None, dirs: list[str]) -> int:
@@ -542,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("snapshot"); p.add_argument("-m", default=f"snapshot {date.today().isoformat()}")
     p = sub.add_parser("log"); p.add_argument("path", nargs="?")
     p = sub.add_parser("restore"); p.add_argument("path"); p.add_argument("rev", nargs="?")
-    p = sub.add_parser("install-hooks"); p.add_argument("--only", help="逗号分隔，如 claude,git")
+    p = sub.add_parser("install-hooks"); p.add_argument("--only", help="逗号分隔，如 claude,antigravity,git")
     sub.add_parser("harnesses")
     p = sub.add_parser("hook"); p.add_argument("harness"); p.add_argument("event")
     sub.add_parser("sync")
@@ -592,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "harnesses":
         for name, h in HARNESSES.items():
-            print(f"{name:8} {h.summary}")
+            print(f"{name:12} {h.summary}")
         return 0
     if a.cmd == "hook":
         h = HARNESSES.get(a.harness)
@@ -612,7 +706,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.list:
             for name, (base, desc) in SKILL_TARGETS.items():
                 mark = "*" if name in DEFAULT_SKILL_TARGETS else " "
-                print(f"{mark} {name:9} {base:28} {desc}")
+                print(f"{mark} {name:12} {base:28} {desc}")
             print("* = 默认；其他 harness 用 --dir <它的技能目录>")
             return 0
         targets = None

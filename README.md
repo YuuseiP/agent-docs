@@ -30,7 +30,7 @@ tests/
 ```
 python agentdocs.py install-skill                    # 默认装到 ~/.claude/skills 和 ~/.agents/skills
 python agentdocs.py install-skill --list             # 看所有目标
-python agentdocs.py install-skill --to all           # claude、agents、codex、gemini、copilot、cursor、opencode 全装
+python agentdocs.py install-skill --to all           # claude、agents、antigravity、codex、gemini、copilot、cursor、opencode 全装
 python agentdocs.py install-skill --dir 某个技能目录   # 列表外的 harness
 ```
 
@@ -38,6 +38,7 @@ python agentdocs.py install-skill --dir 某个技能目录   # 列表外的 harn
 |---|---|---|
 | `claude` | `~/.claude/skills` | Claude Code；Cursor、OpenCode、Copilot 也兼容读 |
 | `agents` | `~/.agents/skills` | 跨工具标准位置：Codex、Cursor、Gemini CLI、OpenCode、Copilot |
+| `antigravity` | `~/.gemini/config/skills` | Antigravity |
 | `codex` / `gemini` / `copilot` / `cursor` / `opencode` | 各家自己的目录 | 只认自家目录的旧版本 |
 
 不用这个仓库也能装：把 `skills/agent-docs-init/` 整个目录复制进目标 harness 的技能目录就行；按 `skills/*/SKILL.md` 扫描仓库的通用安装器也能直接识别。
@@ -54,7 +55,7 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 init --name 项目名   #
 python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # 升级已有项目（幂等；项目副本更新时不降级）
 ```
 
-在项目里用副本：`python .agents/agentdocs/agentdocs.py check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,git] | harnesses`。
+在项目里用副本：`python .agents/agentdocs/agentdocs.py check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,git] | harnesses`。`check` 只扫描受管文档（不扫外部抓取/数据目录），并支持在 `INDEX.md` 接近 40 行时通过 `archive*.md` 或子目录 `INDEX.md` 登记下级文档。
 
 **改了本体之后**：跑测试，`install-skill` 更新各 harness 里的技能包，再对每个用到它的项目 `sync`。改版本号时同步改 `SKILL.md` 的 `metadata.version`（有测试盯着）。
 
@@ -65,6 +66,7 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 | `AGENTS.md`（`CLAUDE.md` 的 `@AGENTS.md`、`GEMINI.md` 的 `@./AGENTS.md` 转发） | Claude Code、Codex、Cursor、Copilot、Gemini CLI、Antigravity | 规则本身：路由、硬约束、收尾协议 |
 | `.agents/skills/handoff`（`.claude/skills/handoff` 转发） | 支持 Agent Skills 标准的工具 | 收尾步骤 |
 | harness `claude` | Claude Code | SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照 |
+| harness `antigravity` | Antigravity | SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照 |
 | harness `git` | **任何**会 commit 的工具和人 | pre-commit 拒绝文档入主仓库；校验通过就快照 |
 | `.agentdocs.git` | 全部 | 被谁改坏都能 `restore` |
 
@@ -98,7 +100,7 @@ hook 命令统一写成 `python "<项目根>/.agents/agentdocs/agentdocs.py" hoo
 
 - 在 git hook 里调用文档仓库的 git，必须去掉 `GIT_INDEX_FILE` 等变量，否则文档会被写进主仓库索引（`dgit()` 已处理）
 - hook 输出 JSON 用 ASCII 转义：Windows 上 hook 管道可能按 GBK 解码
-- 带"拦下"语义的事件要有防死循环的出口（Claude 的 `stop_hook_active`）
+- 带"拦下"语义的事件要有防死循环的出口（Claude 的 `stop_hook_active`、Antigravity 的 `continuationActive`）
 
 ## 测试
 
