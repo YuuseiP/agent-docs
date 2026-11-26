@@ -76,6 +76,8 @@ class Project(unittest.TestCase):
         self.assertIn("hook antigravity session-start", agy_hooks["agent-docs"]["SessionStart"][0]["command"])
         self.assertIn("hook antigravity stop", agy_hooks["agent-docs"]["Stop"][0]["command"])
         self.assertIn("hook git pre-commit", (self.root / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8"))
+        self.assertIn("交付前必测", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn("AGENTS.md §3", (self.root / ".agents" / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8"))
 
     def test_init_from_copy_refused(self):
         r = self.tool("init", check=False)

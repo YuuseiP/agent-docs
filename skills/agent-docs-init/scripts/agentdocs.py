@@ -38,7 +38,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 HERE = Path(__file__).resolve()
 TOOL_REL = ".agents/agentdocs/agentdocs.py"
 SKILL_NAME = "agent-docs-init"

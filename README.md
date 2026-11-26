@@ -63,7 +63,7 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 
 | 层 | 覆盖 | 做什么 |
 |---|---|---|
-| `AGENTS.md`（`CLAUDE.md` 的 `@AGENTS.md`、`GEMINI.md` 的 `@./AGENTS.md` 转发） | Claude Code、Codex、Cursor、Copilot、Gemini CLI、Antigravity | 规则本身：路由、硬约束、收尾协议 |
+| `AGENTS.md`（`CLAUDE.md` 的 `@AGENTS.md`、`GEMINI.md` 的 `@./AGENTS.md` 转发） | Claude Code、Codex、Cursor、Copilot、Gemini CLI、Antigravity | 规则本身：路由、硬约束（含交付前必测）、收尾协议 |
 | `.agents/skills/handoff`（`.claude/skills/handoff` 转发） | 支持 Agent Skills 标准的工具 | 收尾步骤 |
 | harness `claude` | Claude Code | SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照 |
 | harness `antigravity` | Antigravity | SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照 |
