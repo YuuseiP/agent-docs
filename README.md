@@ -55,7 +55,9 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 init --name 项目名   #
 python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # 升级已有项目（幂等；项目副本更新时不降级）
 ```
 
-在项目里用副本：`python .agents/agentdocs/agentdocs.py check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,git] | harnesses`。`check` 只扫描受管文档（不扫外部抓取/数据目录），并支持在 `INDEX.md` 接近 40 行时通过 `archive*.md` 或子目录 `INDEX.md` 登记下级文档。
+按需阅读（只读需要的那一节）：`toc [路径]`（不带路径是文档地图；带路径列章节 + 行号，Markdown 按标题、代码按定义，标出偏长的节）、`find 关键词 [路径]`（命中按所在章节归组）、`show 路径 [节号|标题关键词|L起-止]`（只打印一节，附面包屑、导语、同级节；超过 150 行的文档不带节时只给目录）。
+
+在项目里用副本：`python .agents/agentdocs/agentdocs.py context | check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,git] | harnesses`。`context` 打印 STATE.md + 实时 git 信息（分支、最近提交、未提交改动、STATE 是否过时），给没有 SessionStart hook 的工具开工时用。`check` 只扫描受管文档（不扫外部抓取/数据目录），并支持在 `INDEX.md` 接近 40 行时通过 `archive*.md` 或子目录 `INDEX.md` 登记下级文档。
 
 **改了本体之后**：跑测试，`install-skill` 更新各 harness 里的技能包，再对每个用到它的项目 `sync`。改版本号时同步改 `SKILL.md` 的 `metadata.version`（有测试盯着）。
 
@@ -65,10 +67,25 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 |---|---|---|
 | `AGENTS.md`（`CLAUDE.md` 的 `@AGENTS.md`、`GEMINI.md` 的 `@./AGENTS.md` 转发） | Claude Code、Codex、Cursor、Copilot、Gemini CLI、Antigravity | 规则本身：路由、硬约束（含交付前必测）、收尾协议 |
 | `.agents/skills/handoff`（`.claude/skills/handoff` 转发） | 支持 Agent Skills 标准的工具 | 收尾步骤 |
-| harness `claude` | Claude Code | SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照 |
-| harness `antigravity` | Antigravity | SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照 |
+| harness `claude` | Claude Code | SessionStart 注入 STATE.md + 最近决策 + git 实况（STATE 过时会报警）；PreToolUse 对"不带 offset/limit 整份 Read 超过 300 行的受管文档"每个会话每份先拦一次，拦截理由里直接给章节目录、要求把相关节都读到；再 Read 一次整份就放行（正确性优先：拿不准时宁可整份读）。代码文件不管；Stop 校验，不通过就拦下让它修，通过就快照；会话改了代码而 `docs/state/` 没动时提醒一次 |
+| harness `antigravity` | Antigravity（含 agy CLI） | 同上 |
 | harness `git` | **任何**会 commit 的工具和人 | pre-commit 拒绝文档入主仓库；校验通过就快照 |
 | `.agentdocs.git` | 全部 | 被谁改坏都能 `restore` |
+
+## 设计取舍（参考了哪些同类项目）
+
+| 借鉴自 | 做法 | 在这里怎么落地 |
+|---|---|---|
+| [AGENTS.md](https://agents.md) 标准 | 根目录一份短的 agent 说明，命令写清楚 | AGENTS.md 只做路由（≤ 80 行），验证命令写进 §3 |
+| Anthropic《Effective harnesses for long-running agents》 | 每个会话开工先看进度文件 + git log | SessionStart / `context` 同时给 STATE.md 和 git 实况，不靠人手写"未提交改动" |
+| Cline / Roo Memory Bank | 跨会话的持久化上下文；Roo 有 decisionLog | 只自动注入一份 ≤ 60 行的 STATE，其余按 INDEX 按需读；已定决策进只追加的 `decisions.md` |
+| planning-with-files（Manus 式） | 用 hook 在关键点提醒 agent 回到文件 | Stop 时"改了代码却没动 docs/state"提醒一次，不每回合唠叨 |
+| superpowers `verification-before-completion` | 先拿证据再宣称完成 | AGENTS.md §3「交付前必测」 |
+| 代码 agent 的"先搜索定位再读"（grep → 按行读） | 大文件不整份读 | `toc` / `find` 给章节和行号，`show` 只打印一节；decisions 开工只带最近 5 条 |
+
+**按需读，但不丢整体**：细节文档只读一节会让 agent 只盯局部。对策是两层：全局层（STATE 的「目标与总体规划」+ 最近决策 + git 实况）每次开工自动注入、常驻上下文；细节层按需读，且 `show` / `find` 每次都附上面包屑（文档 > 上级节）、文档导语和同级节目录，让 agent 知道这一节在整体里的位置。AGENTS.md 开工第 3 步要求动手前对照总体规划，改接口 / 跨模块行为前先 `find` 查其他引用和决策。
+
+刻意不做的：Memory Bank 那种每次开工通读 6 个文件（费 token）；spec-kit 那种固定的 spec → plan → tasks 流程（太重，文档分区交给项目自己定）。
 
 ## 新增 harness（hooks）
 
@@ -90,7 +107,9 @@ class Codex(Harness):
 
 核心动作已经和 harness 无关，适配器只负责接线：
 
-- `state_context(root)`：开工时注入的文本
+- `state_context(root)`：开工时注入的文本（STATE.md + 最近决策 + `git_facts()`）
+- `outline()` / `toc()` / `find()` / `show()`：按需阅读；章节边界 = 到下一个同级或更高级标题为止，代码块里的 `#` 不算标题
+- `session_begin(root, 会话 id)` / `session_nudge(root, 会话 id)`：记录会话开始时的代码与 docs/state 指纹；回合结束时"改了代码却没动文档"就返回一次性提醒
 - `guard(root, 说明)`：校验，通过就快照；返回问题列表，由适配器决定是拦下还是放行
 - `rejected_staged(root)`：主仓库暂存区里不该有的文档
 
@@ -100,7 +119,9 @@ hook 命令统一写成 `python "<项目根>/.agents/agentdocs/agentdocs.py" hoo
 
 - 在 git hook 里调用文档仓库的 git，必须去掉 `GIT_INDEX_FILE` 等变量，否则文档会被写进主仓库索引（`dgit()` 已处理）
 - hook 输出 JSON 用 ASCII 转义：Windows 上 hook 管道可能按 GBK 解码
-- 带"拦下"语义的事件要有防死循环的出口（Claude 的 `stop_hook_active`、Antigravity 的 `continuationActive`）
+- 带"拦下"语义的事件要有防死循环的出口（Claude 的 `stop_hook_active`、Antigravity 的 `continuationActive`）；续跑那一回合仍要校验 + 快照，只是不再拦
+- hook 的 stdin 按字节读再按 UTF-8（replace）解码：Windows 上 Antigravity 传来的 `lastUserInput` 是 GBK，按文本读会整体失败、丢掉 `conversationId`
+- Claude Code 的 hook 不要写 `"shell": "bash"`：Windows 上独立 CLI 找不到 Git Bash（如装在非默认路径）时整个 hook 直接失败、注入和校验全部静默失效。改用 `${CLAUDE_PROJECT_DIR}`（Claude Code 自己替换），bash / PowerShell 都能跑
 
 ## 测试
 

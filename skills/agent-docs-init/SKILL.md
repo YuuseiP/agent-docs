@@ -3,7 +3,7 @@ name: agent-docs-init
 description: 给一个新项目（或还没有 AGENTS.md 文档体系的项目）初始化 agent 分级文档体系：AGENTS.md 路由、docs/state 状态、维护协议、handoff 技能、本地文档仓库 .agentdocs.git 与 hooks；也用于把已有项目升级到新版 agent-docs。用户说"初始化文档体系 / agent 文档 / 像别的项目那样的 agent 文档 / 升级 agent-docs"时使用。
 compatibility: 需要 Python 3.9+ 和 git；任何支持 Agent Skills（SKILL.md）的 harness 都能用。
 metadata:
-  version: "0.4.1"
+  version: "0.5.0"
 ---
 
 # agent-docs-init
@@ -18,7 +18,8 @@ metadata:
 2. 运行 `python "<skill>/scripts/agentdocs.py" -C . init --name 项目名`
    - 它会：生成骨架、把工具复制到 `.agents/agentdocs/`、往 .gitignore 加文档路径、`git rm --cached` 已跟踪的文档（本地保留）、建 `.agentdocs.git`、装 hooks、做第一次快照
    - 规则本身写在 AGENTS.md 里，任何 harness 都读得到；hooks 是额外的守护（`harnesses` 子命令列出支持哪些，git pre-commit 对所有工具都生效）
-3. 问用户 2–4 个问题补全项目专属内容：项目一句话、硬约束（只读目录、隐私、语言）、交付前验证命令（单测 / 自检 / 构建 / 冒烟）、文档分区（design / spec / prompts…），然后改 AGENTS.md 的路由表和 §3，按需新建 `docs/<区>/INDEX.md`
+3. 问用户 2–4 个问题补全项目专属内容：项目一句话、硬约束（只读目录、隐私、语言）、交付前验证命令（单测 / 自检 / 构建 / 冒烟）、文档分区（design / spec / prompts…），然后改 AGENTS.md 的路由表和 §3，按需新建 `docs/<区>/INDEX.md`；用户在问答里拍板的事追加到 `docs/state/decisions.md`，STATE.md 的「下一步」写成能直接动手的样子
+   - 先自己看代码 / README / 包配置推断，能推断的给出默认值让用户确认，不要从零问
 4. 跑 `python .agents/agentdocs/agentdocs.py snapshot -m "init 补全"`，通过后汇报。不 commit 主仓库，除非用户要求
 5. 提醒用户：新 hooks 要新开会话才生效
 
@@ -33,4 +34,10 @@ metadata:
 
 ## 项目里的日常命令（用副本）
 
-`python .agents/agentdocs/agentdocs.py check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,git]`
+`python .agents/agentdocs/agentdocs.py context | toc [路径] | find 关键词 [路径] | show 路径 [节] | check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,git]`
+
+`context` 打印 STATE.md + 最近 5 条决策 + 实时 git 信息（分支、最近提交、未提交改动、STATE 是否过时）；Claude Code / Antigravity 的 SessionStart 会自动注入同样内容，其他工具开工时手动跑。
+
+`toc` / `find` / `show` 让 agent 只读需要的那一节（大项目省 token；Claude Code 里整份 Read 超过 300 行的受管文档，每个会话第一次会被 PreToolUse 拦下并回给章节目录，坚持再读一次就放行——正确性优先），`show` / `find` 总附带面包屑、导语和同级节，配合常驻的「目标与总体规划」防止只盯局部。
+
+升级到 0.5 的旧项目：`sync` 不改项目自己的文档。想要新增的 `decisions.md`、STATE 的「目标与总体规划」和新版 AGENTS.md 开工三步（拿全局 → 按需读细节 → 对齐整体），参照 `<skill>/assets/project/` 的模板手动合并（新建 decisions.md 后记得登记到 `docs/state/INDEX.md`）。

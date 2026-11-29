@@ -1,14 +1,16 @@
 ---
 name: handoff
-description: 收尾 / 交接：阶段性任务完成、用户说暂停 / 先到这 / 下次继续、确认了决策、或上下文快满时使用。按维护协议更新 STATE.md、journal、INDEX，并校验 + 快照文档。
+description: 收尾 / 交接：阶段性任务完成、用户说暂停 / 先到这 / 下次继续、确认了决策、或上下文快满时使用。按维护协议更新 STATE.md、decisions、journal、INDEX，并校验 + 快照文档。
 ---
 
 # handoff：收尾与交接
 
-规则的权威版本在 `docs/meta/maintenance.md`，先读它的 §2 判断表。
+流程与 `AGENTS.md §4` 相同，照下面做即可；只有拿不准某项内容该写到哪时，才查 `docs/meta/maintenance.md` §2 判断表。
 
 1. 确认本次代码 / 配置改动已按 `AGENTS.md §3` 跑过验证（跑不了或需实机的明确标「未验证」），再回顾本次会话：做了什么、用户确认 / 否决了什么、实测了什么、还剩什么
-2. 按判断表逐行决定；要写的写，不该写的不写（不复制别处已有的内容）
-3. 新建 journal：`docs/state/journal/YYYY-MM-DD-主题.md`，在 `docs/state/INDEX.md` 日志列表最上面加一行
+2. 按判断表逐行决定；要写的写，不该写的不写（不复制别处已有的内容，不写 git 能给出的）
+   - `STATE.md` 覆盖式重写；「目标与总体规划」标出当前走到哪；「下一步」第一条写成下次开工能直接动手的样子
+   - 用户拍板的事追加到 `docs/state/decisions.md`
+3. 有值得追溯的过程：新建 `docs/state/journal/YYYY-MM-DD-主题.md`，在 `docs/state/INDEX.md` 日志列表最上面加一行
 4. 跑 `python {{tool}} snapshot -m "一句话说明"`，修到通过
 5. 汇报：验证结果（含「未验证」项）+ 更新了哪些文件、每个一句话；文档无变化就说"文档无需更新"。不 commit 主仓库，除非用户要求

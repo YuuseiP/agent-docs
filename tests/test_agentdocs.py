@@ -69,7 +69,8 @@ class Project(unittest.TestCase):
             self.assertIn(line, gi)
         self.assertEqual(self.tool("check").returncode, 0)
         settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(settings["hooks"]), {"SessionStart", "Stop"})
+        self.assertEqual(set(settings["hooks"]), {"SessionStart", "PreToolUse", "Stop"})
+        self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Read")
         agy_hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("agent-docs", agy_hooks)
         self.assertEqual(set(agy_hooks["agent-docs"]), {"SessionStart", "Stop"})
@@ -78,6 +79,10 @@ class Project(unittest.TestCase):
         self.assertIn("hook git pre-commit", (self.root / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8"))
         self.assertIn("交付前必测", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
         self.assertIn("AGENTS.md §3", (self.root / ".agents" / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("decisions.md", (self.root / "docs" / "state" / "INDEX.md").read_text(encoding="utf-8"))
+        self.assertIn("agentdocs.py context", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn("agentdocs.py toc", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn("目标与总体规划", (self.root / "docs" / "state" / "STATE.md").read_text(encoding="utf-8"))
 
     def test_init_from_copy_refused(self):
         r = self.tool("init", check=False)
@@ -128,6 +133,151 @@ class Project(unittest.TestCase):
         self.assertEqual(self.tool("hook", "claude", "stop", input="{}").stdout, "")
         self.assertIn("Claude Code 回合结束", self.doc_log())
 
+    def test_claude_stop_hook_active_still_snapshots(self):
+        """续跑那一回合不再拦，但修好的文档仍要快照（0.4 会直接跳过）。"""
+        with open(self.root / "docs" / "state" / "STATE.md", "a", encoding="utf-8") as f:
+            f.write("fixed\n")
+        self.assertEqual(self.tool("hook", "claude", "stop", input='{"stop_hook_active": true}').stdout, "")
+        self.assertIn("Claude Code 回合结束", self.doc_log())
+
+    def claude(self, event, **payload):
+        out = self.tool("hook", "claude", event, input=json.dumps(payload)).stdout
+        out.encode("ascii")
+        return json.loads(out) if out.strip() else None
+
+    def test_claude_nudges_once_when_code_changed_but_state_untouched(self):
+        self.claude("session-start", session_id="s1")
+        self.assertIsNone(self.claude("stop", session_id="s1"))           # 什么都没改：不提醒
+        (self.root / "app.py").write_text("print(42)\n", encoding="utf-8")
+        out = self.claude("stop", session_id="s1")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("只提醒一次", out["reason"])
+        self.assertIsNone(self.claude("stop", session_id="s1"))           # 同一会话不再提醒
+        self.assertIsNone(self.claude("stop", session_id="unknown"))      # 没有 session-start 基线：不提醒
+
+    def test_claude_no_nudge_when_state_updated(self):
+        self.claude("session-start", session_id="s2")
+        (self.root / "app.py").write_text("print(43)\n", encoding="utf-8")
+        with open(self.root / "docs" / "state" / "STATE.md", "a", encoding="utf-8") as f:
+            f.write("- 做完了 43\n")
+        self.assertIsNone(self.claude("stop", session_id="s2"))
+
+    def test_claude_resume_keeps_session_baseline(self):
+        self.claude("session-start", session_id="s3")
+        (self.root / "app.py").write_text("print(44)\n", encoding="utf-8")
+        self.claude("session-start", session_id="s3", source="compact")   # 压缩后重新注入，基线不重置
+        self.assertEqual(self.claude("stop", session_id="s3")["decision"], "block")
+
+    # ---------------------------------------------------------------- 开工上下文（context / SessionStart）
+    def test_context_has_git_facts(self):
+        ctx = self.claude("session-start")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("实时 git 信息", ctx)
+        self.assertIn("init", ctx)                  # 最近提交
+        self.assertNotIn("可能过时", ctx)           # init 刚写的 STATE 不算过时（含 .gitignore 的宽限）
+        out = self.tool("context").stdout
+        self.assertIn("项目当前状态", out)
+        self.assertNotIn("（agent-docs 自动注入", out)
+
+    def test_context_flags_stale_state(self):
+        state = self.root / "docs" / "state" / "STATE.md"
+        old = state.stat().st_mtime - 3600
+        os.utime(state, (old, old))
+        (self.root / "app.py").write_text("print(5)\n", encoding="utf-8")
+        sh(["git", "add", "app.py"], self.root)
+        sh(["git", "commit", "-qm", "会话外的提交"], self.root)
+        out = self.tool("context").stdout
+        self.assertIn("可能过时", out)
+        self.assertIn("* ", out)
+        self.assertIn("会话外的提交", out)
+
+    def test_context_keeps_global_view(self):
+        """按需读细节的前提：全局规划和最近决策常驻在开工上下文里，decisions 只带最近几条。"""
+        dec = self.root / "docs" / "state" / "decisions.md"
+        with open(dec, "a", encoding="utf-8") as f:
+            for i in range(12):
+                f.write(f"| 2026-11-{i + 1:02d} | 决策{i} | 用户 |\n")
+        out = self.tool("context").stdout
+        self.assertIn("目标与总体规划", out)
+        self.assertIn("决策11", out)
+        self.assertNotIn("决策6 ", out)
+        self.assertNotIn("| 日期 |", out)
+        self.assertIn("对照上面的「目标与总体规划」", out)
+
+    # ---------------------------------------------------------------- 按需阅读（toc / find / show）
+    def big_doc(self):
+        d = self.root / "docs" / "design"
+        d.mkdir()
+        lines = ["# 战斗设计", "", "> 管战斗数值；上级：[INDEX.md](INDEX.md)", ""]
+        for i in range(1, 4):
+            lines += [f"## {i}. 模块{i}", ""]
+            for j in range(1, 3):
+                lines += [f"### {i}.{j} 子节{i}{j}", ""] + [f"模块{i}.{j} 第{k}行" for k in range(50)] + [""]
+        lines[200] += " 暴击倍率 1.5"
+        lines += ["```", "## 代码块里的不是标题", "```"]
+        (d / "combat.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (d / "INDEX.md").write_text("# design\n\n| 文件 | 何时读 |\n|---|---|\n| [combat.md](combat.md) | 改战斗 §2 |\n", encoding="utf-8")
+        return "docs/design/combat.md", lines
+
+    def test_toc_lists_sections_with_lines(self):
+        rel, lines = self.big_doc()
+        out = self.tool("toc", rel).stdout
+        self.assertIn(f"L1-{len(lines)}  # 战斗设计", out)
+        self.assertRegex(out, r"L5-\d+  ## 1\. 模块1")
+        self.assertIn("### 2.1 子节21", out)
+        self.assertNotIn("代码块里的不是标题", out)
+        self.assertIn("管战斗数值", out)                      # 导语
+        self.assertNotIn("### ", self.tool("toc", rel, "--depth", "2").stdout)
+        self.assertIn("docs/design/combat.md（", self.tool("toc").stdout)   # 文档地图
+
+    def test_show_one_section_with_context(self):
+        rel, lines = self.big_doc()
+        out = self.tool("show", rel, "2.1").stdout
+        self.assertIn("战斗设计 > 2. 模块2 > 2.1 子节21", out)   # 面包屑
+        self.assertIn("同级：▶2.1 子节21", out)                 # 同级节
+        self.assertIn("管战斗数值", out)                         # 导语
+        self.assertIn("模块2.1 第49行", out)
+        self.assertNotIn("模块2.2 第0行", out)                   # 只打印这一节
+        self.assertNotIn("模块1.1 第0行", out)
+        self.assertIn("子节32", self.tool("show", rel, "子节32").stdout)
+        self.assertIn("    6  ", self.tool("show", rel, "L6-8").stdout)
+        whole = self.tool("show", rel).stdout                   # 大文档不整份打印，改给目录
+        self.assertIn("不整份打印", whole)
+        self.assertNotIn("模块1.1 第0行", whole)
+
+    def test_claude_pre_read_denies_whole_big_doc_with_toc(self):
+        rel, lines = self.big_doc()
+        full = str(self.root / rel)
+        out = self.claude("pre-read", session_id="s1", tool_name="Read", tool_input={"file_path": full})
+        hso = out["hookSpecificOutput"]
+        self.assertEqual(hso["permissionDecision"], "deny")
+        self.assertIn("### 2.1 子节21", hso["permissionDecisionReason"])        # 直接给目录，省一轮
+        self.assertIn("目标与总体规划", hso["permissionDecisionReason"])
+        self.assertIn("第二次会放行", hso["permissionDecisionReason"])
+        # 正确性优先：同一会话坚持整份读时第二次放行；别的会话照样先拦一次；没有会话 id 时不拦
+        self.assertIsNone(self.claude("pre-read", session_id="s1", tool_input={"file_path": full}))
+        self.assertIsNotNone(self.claude("pre-read", session_id="s2", tool_input={"file_path": full}))
+        self.assertIsNone(self.claude("pre-read", tool_input={"file_path": full}))
+        # 按需读、短文档、非受管文件（代码）、不存在的路径：都放行
+        s3 = {"session_id": "s3"}
+        self.assertIsNone(self.claude("pre-read", **s3, tool_input={"file_path": full, "offset": 100, "limit": 50}))
+        self.assertIsNone(self.claude("pre-read", **s3, tool_input={"file_path": str(self.root / "docs/state/STATE.md")}))
+        (self.root / "big.py").write_text("x = 1\n" * 500, encoding="utf-8")
+        self.assertIsNone(self.claude("pre-read", **s3, tool_input={"file_path": str(self.root / "big.py")}))
+        self.assertIsNone(self.claude("pre-read", **s3, tool_input={"file_path": str(self.root / "nope.md")}))
+        self.assertIsNone(self.claude("pre-read", **s3, tool_input={}))
+        # 拦截记录不影响同一会话的收尾提醒
+        self.claude("session-start", session_id="s4")
+        self.claude("pre-read", session_id="s4", tool_input={"file_path": full})
+        (self.root / "app.py").write_text("print(42)\n", encoding="utf-8")
+        self.assertEqual(self.claude("stop", session_id="s4")["decision"], "block")
+
+    def test_find_groups_hits_by_section(self):
+        rel, lines = self.big_doc()
+        out = self.tool("find", "暴击").stdout
+        self.assertIn(rel, out)
+        self.assertRegex(out, r"L\d+-\d+  战斗设计 > 2\. 模块2 > 2\.2 子节22  · 1 处：L201")
+        self.assertNotEqual(self.tool("find", "完全不存在的词", check=False).returncode, 0)
+
     # ---------------------------------------------------------------- Antigravity
     def test_antigravity_session_start(self):
         out = self.tool("hook", "antigravity", "session-start", input="{}").stdout
@@ -175,6 +325,23 @@ class Project(unittest.TestCase):
         self.assertNotEqual(res2["decision"], "continue")
         self.assertEqual(self.doc_log().count("Antigravity 回合结束"), 2)
 
+    def agy_raw(self, event, payload: dict) -> dict:
+        """按 Antigravity 在 Windows 上的真实样子送 payload：JSON 结构 ASCII，lastUserInput 是 GBK 字节。"""
+        raw = json.dumps(payload).encode("ascii").replace(b"@GBK@", "继续上次的工作".encode("gbk"))
+        r = subprocess.run([sys.executable, str(self.copy), "hook", "antigravity", event], cwd=self.root,
+                           input=raw, capture_output=True, env=ENV)
+        return json.loads(r.stdout.decode("ascii"))
+
+    def test_antigravity_nudges_once_with_gbk_payload(self):
+        base = {"conversationId": "c1", "lastUserInput": "@GBK@", "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True, "continuationActive": False}
+        self.agy_raw("session-start", base)
+        (self.root / "app.py").write_text("print(7)\n", encoding="utf-8")
+        first = self.agy_raw("stop", base)
+        self.assertEqual(first["decision"], "continue")   # 只有读到了 conversationId 才可能提醒
+        self.assertIn("只提醒一次", first["reason"])
+        self.assertEqual(self.agy_raw("stop", base)["decision"], "allow")
+
     def test_antigravity_command_runs_from_agents_dir(self):
         """Antigravity 执行 hook 时 cwd 是 hooks.json 所在目录（.agents/），验证生成的命令可直接运行。"""
         hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
@@ -198,7 +365,7 @@ class Project(unittest.TestCase):
         sp = self.root / ".claude" / "settings.json"
         s = json.loads(sp.read_text(encoding="utf-8"))
         # 模拟 0.1 版的旧命令 + 用户自己的 hook
-        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": 'python "$CLAUDE_PROJECT_DIR/.agents/agentdocs/agentdocs.py" hook-stop'}]},
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "shell": "bash", "command": 'python "$CLAUDE_PROJECT_DIR/.agents/agentdocs/agentdocs.py" hook-stop'}]},
                               {"hooks": [{"type": "command", "command": "echo mine"}]}]
         sp.write_text(json.dumps(s), encoding="utf-8")
         # 同时在 .agents/hooks.json 里放一个用户自己的 hook 和旧版 agent-docs，验证 sync 幂等且不破坏用户配置
@@ -209,8 +376,13 @@ class Project(unittest.TestCase):
         hp.write_text(json.dumps(hdata), encoding="utf-8")
         for _ in range(2):
             sh([sys.executable, str(TOOL), "-C", str(self.root), "sync"], self.root)
-        cmds = [h["command"] for g in json.loads(sp.read_text(encoding="utf-8"))["hooks"]["Stop"] for h in g["hooks"]]
+        stop_hooks = [h for g in json.loads(sp.read_text(encoding="utf-8"))["hooks"]["Stop"] for h in g["hooks"]]
+        cmds = [h["command"] for h in stop_hooks]
         self.assertEqual(sum("agentdocs" in c for c in cmds), 1)
+        ours = next(h for h in stop_hooks if "agentdocs" in h["command"])
+        # 不能绑死 bash：Windows 找不到 Git Bash 时 hook 会整个失败
+        self.assertNotIn("shell", ours)
+        self.assertIn("${CLAUDE_PROJECT_DIR}/", ours["command"])
         self.assertIn("echo mine", cmds)
         self.assertTrue(any(c.endswith("hook claude stop") for c in cmds))
         agy = json.loads(hp.read_text(encoding="utf-8"))

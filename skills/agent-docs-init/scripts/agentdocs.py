@@ -7,6 +7,10 @@
 由项目根目录下独立的本地仓库 .agentdocs.git 做版本快照，不推送到任何远端。
 
 在项目里（用副本）：
+  context                    打印开工上下文：STATE.md + 最近决策 + 实时 git 信息（没有 SessionStart hook 的工具开工时跑）
+  toc [路径] [--depth N]      不带路径：文档地图；带路径：章节目录 + 行号（Markdown 按标题，代码按定义）
+  find 关键词 [路径]           在文档里搜，按所在章节归组，告诉你该读哪一节
+  show 路径 [节]              只打印一节（章节号 / 标题关键词 / L起-止），附面包屑、导语和同级节
   check                      校验：死链 / 未登记 / 行数上限 / 主仓库不得跟踪文档
   snapshot [-m 说明]          校验通过后把文档提交到 .agentdocs.git（无变化则跳过）
   log [路径]                  查看快照历史
@@ -29,16 +33,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 HERE = Path(__file__).resolve()
 TOOL_REL = ".agents/agentdocs/agentdocs.py"
 SKILL_NAME = "agent-docs-init"
@@ -150,13 +155,324 @@ def hook_command(prefix: str, harness: str, event: str) -> str:
 
 # ---------------------------------------------------------------- 核心动作（与 harness 无关）
 
-def state_context(root: Path) -> str | None:
-    state = root / "docs" / "state" / "STATE.md"
+STATE_REL = "docs/state/STATE.md"
+MAX_COMMITS, MAX_FILES = 5, 10
+STALE_SLACK = 120   # 秒
+
+
+def git_facts(root: Path) -> str:
+    """开工时最该知道、又不该手写进 STATE 的事实：分支、最近提交、未提交改动，以及 STATE 是否已过时。
+
+    STATE 过时的判据：它最后一次修改之后，主仓库又有了提交，或有文件被改。
+    写 STATE 的 agent 常忘了更新，人也会在会话外改代码；与其指望文档永远新，不如每次开工把落差摆出来。
+    """
+    if not (root / ".git").exists() or run(["git", "rev-parse", "HEAD"], root).returncode != 0:
+        return ""
+    state = root / STATE_REL
+    # 宽限：收尾写完 STATE 紧接着的 commit / 小改动（包括 init 自己改的 .gitignore），本来就是 STATE 已记录的工作
+    since = state.stat().st_mtime + STALE_SLACK if state.exists() else None
+    branch = run(["git", "branch", "--show-current"], root).stdout.strip() or "（detached HEAD）"
+    out = [f"- 分支 `{branch}`，最近提交（* = STATE.md 更新之后的）："]
+    newer = 0
+    log = run(["git", "log", "-200", "--format=%ct\t%h %ad %s", "--date=format:%Y-%m-%d %H:%M"], root)
+    for i, line in enumerate(log.stdout.splitlines()):
+        ts, _, text = line.partition("\t")
+        star = since is not None and ts.isdigit() and int(ts) > since
+        newer += star
+        if i < MAX_COMMITS:
+            out.append(f"  - {'* ' if star else ''}{text}")
+        elif not star:
+            break
+    changed = []
+    for line in run(["git", "-c", "core.quotepath=off", "status", "--porcelain=v1", "-uall"], root).stdout.splitlines():
+        path = line[3:].split(" -> ")[-1].strip('"')
+        if not is_managed(path):
+            changed.append((line[:2].strip() or "?", path))
+    stale_files = [p for _, p in changed if since is not None and (root / p).exists()
+                   and (root / p).stat().st_mtime > since]
+    if changed:
+        shown = ", ".join(f"{s} {p}" for s, p in changed[:MAX_FILES]) + (" …" if len(changed) > MAX_FILES else "")
+        out.append(f"- 未提交改动 {len(changed)} 个文件：{shown}")
+    else:
+        out.append("- 工作区干净")
+    if since is not None and (newer or stale_files):
+        when = datetime.fromtimestamp(since - STALE_SLACK).strftime("%Y-%m-%d %H:%M")
+        parts = ([f"{newer} 个新提交"] if newer else []) + ([f"{len(stale_files)} 个文件被改"] if stale_files else [])
+        out.append(f"- **STATE.md 可能过时**：它最后修改于 {when}，之后主仓库有 {'、'.join(parts)}。"
+                   "先用上面的提交 / 改动核对它的「阶段」和「下一步」，再动手；收尾时把它更新到真实状态")
+    return "## 实时 git 信息（自动生成，以此为准；STATE.md 里不用再手写这些）\n\n" + "\n".join(out)
+
+
+DECISIONS_REL = "docs/state/decisions.md"
+RECENT_DECISIONS = 5
+
+
+def recent_decisions(root: Path) -> list[str]:
+    """decisions.md 只追加、会越来越长：开工只带最近几条，其余用 find 按需查。"""
+    p = root / DECISIONS_REL
+    if not p.exists():
+        return []
+    rows = [l for l in p.read_text(encoding="utf-8", errors="replace").splitlines()
+            if l.startswith("|") and not re.match(r"^\|[\s|:-]*$", l)]
+    return rows[1:][-RECENT_DECISIONS:]   # 去掉表头
+
+
+def state_context(root: Path, injected: bool = True) -> str | None:
+    """开工上下文 = 全局视图（STATE 全文 + 最近决策 + git 实况）。细节文档不进来，按需 toc / find / show。"""
+    state = root / STATE_REL
     if not state.exists():
         return None
-    return ("（agent-docs 自动注入，无需再读这个文件）docs/state/STATE.md 当前内容：\n\n"
-            + state.read_text(encoding="utf-8")
-            + "\n\n规则入口在 AGENTS.md；文档不进主 git，收尾按 AGENTS.md §4 执行。")
+    head = ("（agent-docs 自动注入，无需再读这个文件）" if injected else "") + "docs/state/STATE.md 当前内容：\n\n"
+    facts = git_facts(root)
+    dec = recent_decisions(root)
+    dec_block = (f"## 最近 {len(dec)} 条已定决策（全部见 {DECISIONS_REL}，按关键词查：`python {TOOL_REL} find 关键词`）\n\n"
+                 + "\n".join(dec) + "\n\n") if dec else ""
+    return (head + state.read_text(encoding="utf-8").rstrip() + "\n\n" + dec_block
+            + (facts + "\n\n" if facts else "")
+            + "细节文档按需读（`toc` / `find` 定位，`show` 只读那一节），但动手前和收尾时都要对照上面的「目标与总体规划」；"
+              "规则入口在 AGENTS.md，收尾按 AGENTS.md 的收尾协议执行。")
+
+
+# ---------------------------------------------------------------- 按需阅读：只读需要的那一节，但不丢整体
+# 大项目里整份读文档最费 token。toc 给出章节和行号，find 把命中归到所在章节，show 只打印一节。
+# 防"只见局部"：show / find 总带上面包屑（文档标题 > 上级节）、文档导语和同级节目录，
+# 让 agent 知道这一节在整体里的位置、旁边还有什么；全局规划则由开工注入的 STATE 常驻。
+
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+CODE_SYM_RE = re.compile(r"^(\s*)(?:export\s+)?(?:default\s+)?(?:pub(?:\(\w+\))?\s+)?(?:async\s+)?"
+                         r"(?:def|class|function|func|fn|interface|struct|enum|trait|impl|type|module)\s+[\w$.<>]+")
+LONG_SECTION = 150   # 行；超过的节在 toc 里标出来，建议再拆小节
+READ_GUARD_LINES = 300   # 行；Claude Code 整份 Read 超过这么长的受管文档时，每个会话每份只先拦一次（回给目录）
+SHOW_MAX = 400
+
+
+def outline(text: str, markdown: bool) -> list[tuple[int, int, int, str]]:
+    """返回 [(层级, 起始行, 结束行, 标题)]，行号从 1 开始、含首尾。代码文件按顶层 / 缩进的定义近似分节。"""
+    lines = text.splitlines()
+    items: list[tuple[int, int, str]] = []
+    fenced = False
+    for i, line in enumerate(lines, 1):
+        if markdown:
+            if FENCE_RE.match(line):
+                fenced = not fenced
+                continue
+            m = None if fenced else HEADING_RE.match(line)
+            if m:
+                items.append((len(m.group(1)), i, m.group(2).strip()))
+        else:
+            m = CODE_SYM_RE.match(line)
+            if m:
+                items.append((1 if not m.group(1) else 2, i, line.strip()[:100]))
+    out = []
+    for k, (lvl, start, title) in enumerate(items):
+        end = len(lines)
+        for lvl2, start2, _ in items[k + 1:]:
+            if lvl2 <= lvl:
+                end = start2 - 1
+                break
+        out.append((lvl, start, end, title))
+    return out
+
+
+def _doc_text(root: Path, rel: str) -> tuple[Path, str] | None:
+    p = Path(rel)
+    p = p if p.is_absolute() else root / p
+    if not p.is_file():
+        return None
+    return p, p.read_text(encoding="utf-8", errors="replace")
+
+
+def _rel(root: Path, p: Path) -> str:
+    try:
+        return p.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def doc_intro(text: str, secs: list[tuple[int, int, int, str]], limit: int = 3) -> list[str]:
+    """文档导语：第一个二级（或更深）标题之前的非空行，去掉一级标题本身。"""
+    lines = text.splitlines()
+    stop = next((s for lvl, s, _, _ in secs if lvl >= 2), len(lines) + 1)
+    head = lines[:stop - 1]
+    if head and head[0].strip() == "---":   # YAML frontmatter：取 description，其余跳过
+        end = next((i for i in range(1, len(head)) if head[i].strip() == "---"), 0)
+        desc = [l.split(":", 1)[1].strip() for l in head[1:end] if l.startswith("description:")]
+        head = desc + head[end + 1:]
+    intro = [l.strip() for l in head if l.strip() and not HEADING_RE.match(l) and not l.lstrip().startswith("|")]
+    return [l[:200] for l in intro[:limit]]
+
+
+def breadcrumb(secs: list[tuple[int, int, int, str]], idx: int) -> list[str]:
+    chain, lvl = [], secs[idx][0]
+    for j in range(idx - 1, -1, -1):
+        if secs[j][0] < lvl:
+            chain.append(secs[j][3])
+            lvl = secs[j][0]
+    return chain[::-1] + [secs[idx][3]]
+
+
+def toc_text(root: Path, rel: str, depth: int = 3) -> str | None:
+    got = _doc_text(root, rel)
+    if not got:
+        return None
+    p, text = got
+    md = p.suffix.lower() in (".md", ".markdown")
+    secs = outline(text, md)
+    out = [f"{_rel(root, p)}（{len(text.splitlines())} 行）"]
+    out += [f"  {l}" for l in doc_intro(text, secs)]
+    for k, (lvl, s, e, title) in enumerate(secs):
+        if lvl <= depth:
+            # 只看本节自己的正文（到第一个子节为止）：有子节的父节不算长
+            own_end = secs[k + 1][1] - 1 if k + 1 < len(secs) and secs[k + 1][1] <= e else e
+            mark = f"  ← 本节 {own_end - s + 1} 行，偏长" if md and lvl >= 2 and own_end - s + 1 > LONG_SECTION else ""
+            out.append(f"{'  ' * (lvl - 1)}L{s}-{e}  {('#' * lvl + ' ') if md else ''}{title}{mark}")
+    if not secs:
+        out.append("  （没有可识别的章节；按关键词查：find 关键词 路径，或按行号读：show 路径 L起-止）")
+    return "\n".join(out)
+
+
+def toc(root: Path, rel: str | None, depth: int) -> int:
+    if not rel:
+        # 不带路径：只列文档地图（路径、行数、导语第一句），不展开章节，大项目里也很短
+        for f in iter_md(root):
+            text = f.read_text(encoding="utf-8", errors="replace")
+            intro = doc_intro(text, outline(text, True), 1)
+            print(f"{_rel(root, f)}（{len(text.splitlines())} 行）" + (f"  {intro[0][:80]}" if intro else ""))
+        print(f"\n看某份的章节和行号：python {TOOL_REL} toc 路径")
+        return 0
+    t = toc_text(root, rel, depth)
+    print(t if t is not None else f"找不到文件：{rel}")
+    return 0 if t is not None else 1
+
+
+def big_doc_read_hint(root: Path, file_path: str) -> tuple[str, str] | None:
+    """整份读一份超过 READ_GUARD_LINES 行的受管文档时，返回 (相对路径, 拦截理由，附章节目录)；其他情况返回 None。"""
+    if not file_path:
+        return None
+    p = Path(file_path)
+    p = p if p.is_absolute() else root / p
+    try:
+        rel = p.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return None
+    if not is_managed(rel) or p.suffix.lower() != ".md" or not p.is_file():
+        return None
+    n = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+    if n <= READ_GUARD_LINES:
+        return None
+    return rel, (f"agent-docs：{rel} 有 {n} 行，这次先不整份读，下面是章节目录。正确性优先于省 token：\n"
+                 f"- 把和任务相关的节都读到：用 `python {TOOL_REL} find 关键词 {rel}` 按任务的几个关键词（含同义词）定位，"
+                 f"再用 Read 的 offset/limit 或 `python {TOOL_REL} show {rel} 节号|关键词` 读；"
+                 "另外用 find 查 docs/state/decisions.md 里的相关决策\n"
+                 "- 拿不准哪些节相关、或要改的东西牵涉全文时：直接再 Read 一次整份，第二次会放行，宁可多读也别漏规则\n"
+                 "- 读完局部，动手前对照开工时注入的「目标与总体规划」\n\n"
+                 + (toc_text(root, rel, 3) or ""))
+
+
+def _match_sections(secs, sel: str) -> list[int]:
+    s = sel.strip().lstrip("§").strip()
+    if re.fullmatch(r"\d+(\.\d+)*\.?", s):
+        num = s.rstrip(".")
+        pat = re.compile(rf"^(?:§\s*)?{re.escape(num)}(?:\.|\s|、|$)(?!\d)")
+        hits = [i for i, x in enumerate(secs) if pat.match(x[3])]
+        if hits:
+            return hits
+    low = s.lower()
+    return [i for i, x in enumerate(secs) if low in x[3].lower()]
+
+
+def show(root: Path, rel: str, sel: str | None) -> int:
+    got = _doc_text(root, rel)
+    if not got:
+        print(f"找不到文件：{rel}")
+        return 1
+    p, text = got
+    lines = text.splitlines()
+    secs = outline(text, p.suffix.lower() in (".md", ".markdown"))
+    name = _rel(root, p)
+    if not sel:
+        if len(lines) <= LONG_SECTION:
+            start, end, crumb, idx = 1, len(lines), [], None
+        else:
+            print(f"{name} 有 {len(lines)} 行，不整份打印；先选一节：")
+            return toc(root, rel, 3)
+    elif (m := re.fullmatch(r"L?(\d+)(?:-(\d+))?", sel.strip())):
+        start = max(1, int(m.group(1)))
+        end = min(len(lines), int(m.group(2) or start + 80))
+        idx = max((i for i, x in enumerate(secs) if x[1] <= start), default=None, key=lambda i: secs[i][1])
+        crumb = breadcrumb(secs, idx) if idx is not None else []
+    else:
+        hits = _match_sections(secs, sel)
+        if not hits:
+            print(f"{name} 里没有匹配「{sel}」的章节；章节如下：")
+            return toc(root, rel, 3)
+        idx = hits[0]
+        _, start, end, _ = secs[idx]
+        crumb = breadcrumb(secs, idx)
+        if len(hits) > 1:
+            print("另有匹配：" + "；".join(f"L{secs[i][1]} {secs[i][3]}" for i in hits[1:6]))
+    # 先给位置感：面包屑 + 导语 + 同级节，再给正文
+    print(f"== {name} · " + (" > ".join(crumb) if crumb else f"L{start}-{end}"))
+    for l in doc_intro(text, secs):
+        print(f"   {l}")
+    if idx is not None:
+        lvl = secs[idx][0]
+        parent_end = next((secs[j][2] for j in range(idx - 1, -1, -1) if secs[j][0] < lvl), len(lines))
+        parent_start = next((secs[j][1] for j in range(idx - 1, -1, -1) if secs[j][0] < lvl), 0)
+        sib = [x for x in secs if x[0] == lvl and parent_start < x[1] <= parent_end]
+        if len(sib) > 1:
+            print("   同级：" + " | ".join(("▶" if x[1] == secs[idx][1] else "") + f"{x[3][:30]} L{x[1]}" for x in sib[:12])
+                  + (" …" if len(sib) > 12 else ""))
+    shown_end = min(end, start + SHOW_MAX - 1)
+    print()
+    for n in range(start, shown_end + 1):
+        print(f"{n:>5}  {lines[n - 1]}")
+    if shown_end < end:
+        print(f"…（本节共 {end - start + 1} 行，只打印了前 {SHOW_MAX} 行；继续：show {rel} L{shown_end + 1}-{end}）")
+    return 0
+
+
+def find(root: Path, query: str, rel: str | None) -> int:
+    """在文档里搜关键词（不分大小写），按所在章节归组：告诉你去读哪一节，而不是整份读。"""
+    if rel:
+        base = Path(rel) if Path(rel).is_absolute() else root / rel
+        files = sorted(base.rglob("*.md")) if base.is_dir() else [base]
+    else:
+        files = iter_md(root)
+    q, shown, total = query.lower(), 0, 0
+    for f in files:
+        if not f.is_file():
+            continue
+        text = f.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        hits = [i for i, l in enumerate(lines, 1) if q in l.lower()]
+        if not hits:
+            continue
+        secs = outline(text, f.suffix.lower() in (".md", ".markdown"))
+        groups: dict[int | None, list[int]] = {}
+        for n in hits:
+            idx = max((i for i, x in enumerate(secs) if x[1] <= n), default=None, key=lambda i: secs[i][1])
+            groups.setdefault(idx, []).append(n)
+        print(_rel(root, f))
+        for idx, ns in groups.items():
+            total += 1
+            if shown >= 30:
+                continue
+            shown += 1
+            where = (f"L{secs[idx][1]}-{secs[idx][2]}  " + " > ".join(breadcrumb(secs, idx))) if idx is not None else "（标题之前）"
+            print(f"  {where}  · {len(ns)} 处：" + " ".join(f"L{n}" for n in ns[:8]) + (" …" if len(ns) > 8 else ""))
+            # 片段：标题行不算（面包屑里已有）；命中少就全列（如 decisions 表里的几行），多就列前 3 处
+            body = [n for n in ns if not HEADING_RE.match(lines[n - 1])] or ns
+            for n in body if len(body) <= 6 else body[:3]:
+                print(f"      L{n}: {lines[n - 1].strip()[:120]}")
+    if total == 0:
+        print(f"没找到「{query}」")
+        return 1
+    if total > shown:
+        print(f"…共 {total} 个章节命中，只列了前 {shown} 个；换个更具体的词")
+    print(f"\n读某一节：python {TOOL_REL} show 路径 L起-止（或章节号 / 标题关键词）")
+    return 0
 
 
 def guard(root: Path, msg: str) -> list[str]:
@@ -164,6 +480,89 @@ def guard(root: Path, msg: str) -> list[str]:
     if not errors:
         commit(root, msg)
     return errors
+
+
+# ---------------------------------------------------------------- 收尾提醒（每个会话最多一次）
+# 结构校验只能保证文档"没坏"，管不了"忘了写"。会话里改了代码、docs/state 却一字未动时，
+# 在回合结束拦一次，让 agent 自己判断：是收尾就更新，不是就一句话放行。只拦一次，避免每回合唠叨。
+
+SESSIONS_FILE = "agentdocs-sessions.json"   # 放在 .agentdocs.git/ 里：不进任何仓库
+MAX_SESSIONS = 50
+
+
+def _digest(*chunks: str | bytes) -> str:
+    h = hashlib.sha1()
+    for c in chunks:
+        h.update(c.encode("utf-8", "replace") if isinstance(c, str) else c)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def code_fingerprint(root: Path) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    # 不跑 git diff（大仓库慢）：HEAD + 状态列表 + 每个脏文件的 mtime，足以发现"本会话动过代码"
+    head = run(["git", "rev-parse", "HEAD"], root).stdout.strip()
+    status = run(["git", "-c", "core.quotepath=off", "status", "--porcelain=v1", "-uall"], root).stdout
+    paths = [l[3:].split(" -> ")[-1].strip('"') for l in status.splitlines()]
+    mtimes = [f"{p}:{(root / p).stat().st_mtime_ns}" for p in paths if (root / p).is_file()]
+    return _digest(head, status, *mtimes)
+
+
+def docs_fingerprint(root: Path) -> str:
+    state_dir = root / "docs" / "state"
+    files = sorted(p for p in state_dir.rglob("*") if p.is_file()) if state_dir.exists() else []
+    return _digest(*[p.relative_to(root).as_posix() for p in files], *[p.read_bytes() for p in files])
+
+
+def _sessions(root: Path) -> tuple[Path, dict]:
+    sf = root / ".agentdocs.git" / SESSIONS_FILE
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    return sf, data if isinstance(data, dict) else {}
+
+
+def session_begin(root: Path, sid: str) -> None:
+    if not sid or not (root / ".agentdocs.git").exists():
+        return
+    sf, data = _sessions(root)
+    if sid in data:
+        return  # resume / compact 时 session_id 不变：保留最初的基线
+    data[sid] = {"code": code_fingerprint(root), "docs": docs_fingerprint(root), "nudged": False}
+    data = dict(list(data.items())[-MAX_SESSIONS:])
+    sf.write_text(json.dumps(data), encoding="utf-8")
+
+
+def session_nudge(root: Path, sid: str) -> str | None:
+    """本会话改了代码但 docs/state 没动、且还没提醒过 → 返回提醒文本（并记下已提醒）。"""
+    sf, data = _sessions(root)
+    base = data.get(sid)
+    if not sid or not base or base.get("nudged") or base.get("code") is None:
+        return None
+    if code_fingerprint(root) == base["code"] or docs_fingerprint(root) != base["docs"]:
+        return None
+    base["nudged"] = True
+    sf.write_text(json.dumps(data), encoding="utf-8")
+    return ("agent-docs 提醒（每个会话只提醒一次）：本会话改了代码，但 docs/state/ 还没动。\n"
+            "- 如果这是阶段收尾、用户要暂停，或你做出了下次需要知道的决定：按 AGENTS.md 的收尾协议更新 STATE.md"
+            "（必要时写 journal），再结束\n"
+            "- 如果任务还在进行中，或确实没有值得记录的变化：不用改文档，直接结束本回合即可")
+
+
+def session_first_deny(root: Path, sid: str, rel: str) -> bool:
+    """本会话第一次整份读 rel → 记下并返回 True（拦）；之后返回 False（放行）。记不了会话时一律放行。"""
+    if not sid or not (root / ".agentdocs.git").exists():
+        return False
+    sf, data = _sessions(root)
+    denied = data.setdefault(sid, {}).setdefault("denied", [])
+    if rel in denied:
+        return False
+    denied.append(rel)
+    data = dict(list(data.items())[-MAX_SESSIONS:])
+    sf.write_text(json.dumps(data), encoding="utf-8")
+    return True
 
 
 def rejected_staged(root: Path) -> list[str]:
@@ -176,45 +575,70 @@ def rejected_staged(root: Path) -> list[str]:
 @register
 class ClaudeCode(Harness):
     name = "claude"
-    summary = "Claude Code：SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照"
+    summary = ("Claude Code：SessionStart 注入 STATE.md + 最近决策 + git 实况；PreToolUse 拦整份读大文档（回给章节目录）；"
+               "Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒")
     managed = [".claude/skills", ".claude/settings.json"]
     ignore = ["/.claude/"]
-    EVENTS = {"SessionStart": ("session-start", None), "Stop": ("stop", "agent-docs 检查文档")}
+    # 事件 → (子命令, 状态提示, matcher)
+    EVENTS = {"SessionStart": ("session-start", None, None),
+              "PreToolUse": ("pre-read", None, "Read"),
+              "Stop": ("stop", "agent-docs 检查文档", None)}
 
     def install(self, root: Path) -> str:
         sp = root / ".claude" / "settings.json"
         settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
         hooks = settings.setdefault("hooks", {})
-        for event, (sub, msg) in self.EVENTS.items():
+        for event, (sub, msg, matcher) in self.EVENTS.items():
             # 先去掉旧的 agent-docs 条目（升级时命令可能变了），别人的 hook 原样保留
             groups = []
             for g in hooks.get(event, []):
                 kept = [h for h in g.get("hooks", []) if TOOL_REL not in h.get("command", "")]
                 if kept:
                     groups.append({**g, "hooks": kept})
-            h = {"type": "command", "shell": "bash",
-                 "command": hook_command("$CLAUDE_PROJECT_DIR/", self.name, sub), "timeout": 60}
+            # 不指定 shell：Windows 上 Claude Code 找不到 Git Bash 时，"shell": "bash" 的 hook 会直接失败
+            # （独立 CLI 常见）。${CLAUDE_PROJECT_DIR} 由 Claude Code 自己替换，bash / PowerShell 下都能用。
+            h = {"type": "command",
+                 "command": hook_command("${CLAUDE_PROJECT_DIR}/", self.name, sub), "timeout": 60}
             if msg:
                 h["statusMessage"] = msg
-            groups.append({"hooks": [h]})
+            groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [h]})
             hooks[event] = groups
         write_text(sp, json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
-        return ".claude/settings.json（SessionStart、Stop）"
+        return ".claude/settings.json（SessionStart、PreToolUse:Read、Stop）"
 
     def handle(self, event: str, root: Path, payload: dict) -> int:
         # 输出一律 ASCII 转义：Windows 上 hook 的管道可能按 GBK 解码
+        sid = str(payload.get("session_id") or "")
         if event == "session-start":
+            session_begin(root, sid)
             ctx = state_context(root)
             if ctx:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
             return 0
+        if event == "pre-read":
+            inp = payload.get("tool_input") or {}
+            if inp.get("offset") is not None or inp.get("limit") is not None:
+                return 0   # 已经在按需读
+            try:
+                hint = big_doc_read_hint(root, str(inp.get("file_path") or ""))
+                # 正确性优先：同一会话同一份文档只拦第一次（给目录、引导按节读）；agent 坚持要整份时第二次放行
+                if hint and session_first_deny(root, sid, hint[0]):
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                             "permissionDecisionReason": hint[1]}}))
+            except Exception:   # 这个 hook 只是省 token，出任何问题都放行，不能挡住正常工作
+                pass
+            return 0
         if event == "stop":
-            if payload.get("stop_hook_active"):
-                return 0  # 已经因本 hook 续跑过一次，不再拦，避免死循环
             errors = guard(root, f"auto: Claude Code 回合结束 {date.today().isoformat()}")
+            if payload.get("stop_hook_active"):
+                return 0  # 已经因本 hook 续跑过一次：照常校验 + 快照，但不再拦，避免死循环
             if errors:
-                reason = "agent-docs 文档检查未通过，按 AGENTS.md §4 修好再结束：\n" + "\n".join("- " + e for e in errors)
+                reason = "agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
                 print(json.dumps({"decision": "block", "reason": reason}))
+                return 0
+            nudge = session_nudge(root, sid)
+            if nudge:
+                print(json.dumps({"decision": "block", "reason": nudge}))
             return 0
         print(f"claude：未知事件 {event}", file=sys.stderr)
         return 2
@@ -225,7 +649,7 @@ class ClaudeCode(Harness):
 @register
 class Antigravity(Harness):
     name = "antigravity"
-    summary = "Antigravity：SessionStart 注入 STATE.md；Stop 校验，不通过就拦下让它修，通过就快照"
+    summary = "Antigravity：SessionStart 注入 STATE.md + git 实况；Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒"
     # .agents/hooks.json 已在 CORE_MANAGED 的 .agents 与 CORE_IGNORE 的 /.agents/ 下
     EVENTS = {"SessionStart": "session-start", "Stop": "stop"}
     HOOK_NAME = "agent-docs"
@@ -244,7 +668,9 @@ class Antigravity(Harness):
 
     def handle(self, event: str, root: Path, payload: dict) -> int:
         # 输出一律 ASCII 转义：Windows 上 hook 的管道可能按 GBK 解码
+        sid = str(payload.get("conversationId") or "")
         if event == "session-start":
+            session_begin(root, sid)
             ctx = state_context(root)
             if ctx:
                 print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": ctx}}]}))
@@ -257,10 +683,15 @@ class Antigravity(Harness):
                 print(json.dumps({"decision": "allow"}))
                 return 0
             errors = guard(root, f"auto: Antigravity 回合结束 {date.today().isoformat()}")
-            if errors and not payload.get("continuationActive"):
-                reason = "agent-docs 文档检查未通过，按 AGENTS.md §4 修好再结束：\n" + "\n".join("- " + e for e in errors)
-                print(json.dumps({"decision": "continue", "reason": reason}))
-                return 0
+            if not payload.get("continuationActive"):
+                if errors:
+                    reason = "agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
+                    print(json.dumps({"decision": "continue", "reason": reason}))
+                    return 0
+                nudge = session_nudge(root, sid)
+                if nudge:
+                    print(json.dumps({"decision": "continue", "reason": nudge}))
+                    return 0
             print(json.dumps({"decision": "allow"}))
             return 0
         print(f"antigravity：未知事件 {event}", file=sys.stderr)
@@ -633,6 +1064,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init"); p.add_argument("--name")
     sub.add_parser("check")
+    sub.add_parser("context")
+    p = sub.add_parser("toc"); p.add_argument("path", nargs="?"); p.add_argument("--depth", type=int, default=3)
+    p = sub.add_parser("find"); p.add_argument("query"); p.add_argument("path", nargs="?")
+    p = sub.add_parser("show"); p.add_argument("path"); p.add_argument("section", nargs="?")
     p = sub.add_parser("snapshot"); p.add_argument("-m", default=f"snapshot {date.today().isoformat()}")
     p = sub.add_parser("log"); p.add_argument("path", nargs="?")
     p = sub.add_parser("restore"); p.add_argument("path"); p.add_argument("rev", nargs="?")
@@ -660,6 +1095,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "init":
         return init(root, a.name or root.name)
+    if a.cmd == "context":
+        ctx = state_context(root, injected=False)
+        print(ctx or f"{root} 没有 {STATE_REL}；先 init")
+        return 0 if ctx else 1
+    if a.cmd == "toc":
+        return toc(root, a.path, a.depth)
+    if a.cmd == "find":
+        return find(root, a.query, a.path)
+    if a.cmd == "show":
+        return show(root, a.path, a.section)
     if a.cmd == "check":
         errors = check(root)
         if errors:
@@ -695,8 +1140,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         payload = {}
         if h.reads_stdin and sys.stdin and not sys.stdin.isatty():
+            # 按字节读：Windows 上 Antigravity 传来的 lastUserInput 等字段是 GBK，按文本读会整体解码失败、丢掉 payload
+            raw = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode()
             try:
-                payload = json.loads(sys.stdin.read() or "{}")
+                payload = json.loads(raw.decode("utf-8", "replace") or "{}")
             except ValueError:
                 payload = {}
         return h.handle(a.event, root, payload if isinstance(payload, dict) else {})
