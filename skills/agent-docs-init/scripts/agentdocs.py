@@ -37,13 +37,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 HERE = Path(__file__).resolve()
 TOOL_REL = ".agents/agentdocs/agentdocs.py"
 SKILL_NAME = "agent-docs-init"
@@ -346,8 +347,18 @@ def toc(root: Path, rel: str | None, depth: int) -> int:
     return 0 if t is not None else 1
 
 
-def big_doc_read_hint(root: Path, file_path: str) -> tuple[str, str] | None:
+# 拦截理由里"怎么读一部分 / 怎么坚持整份读"，按 harness 的工具说法写，agent 才照着做得到
+READ_HOW = {
+    "claude": ("Read 的 offset/limit", "直接再 Read 一次整份"),
+    "antigravity": ("read_file 的 StartLine/EndLine", "直接再整份 read_file 一次"),
+    "codex": ("`Get-Content 路径 | Select-Object -Skip N -First M` 或 `sed -n 'a,bp' 路径`",
+              "直接把同一条整份读的命令再跑一次"),
+}
+
+
+def big_doc_read_hint(root: Path, file_path: str, who: str = "claude") -> tuple[str, str] | None:
     """整份读一份超过 READ_GUARD_LINES 行的受管文档时，返回 (相对路径, 拦截理由，附章节目录)；其他情况返回 None。"""
+    part, whole = READ_HOW.get(who, READ_HOW["claude"])
     if not file_path:
         return None
     p = Path(file_path)
@@ -363,9 +374,9 @@ def big_doc_read_hint(root: Path, file_path: str) -> tuple[str, str] | None:
         return None
     return rel, (f"agent-docs：{rel} 有 {n} 行，这次先不整份读，下面是章节目录。正确性优先于省 token：\n"
                  f"- 把和任务相关的节都读到：用 `python {TOOL_REL} find 关键词 {rel}` 按任务的几个关键词（含同义词）定位，"
-                 f"再用 Read 的 offset/limit 或 `python {TOOL_REL} show {rel} 节号|关键词` 读；"
+                 f"再用 {part} 或 `python {TOOL_REL} show {rel} 节号|关键词` 读；"
                  "另外用 find 查 docs/state/decisions.md 里的相关决策\n"
-                 "- 拿不准哪些节相关、或要改的东西牵涉全文时：直接再 Read 一次整份，第二次会放行，宁可多读也别漏规则\n"
+                 f"- 拿不准哪些节相关、或要改的东西牵涉全文时：{whole}，第二次会放行，宁可多读也别漏规则\n"
                  "- 读完局部，动手前对照开工时注入的「目标与总体规划」\n\n"
                  + (toc_text(root, rel, 3) or ""))
 
@@ -565,6 +576,16 @@ def session_first_deny(root: Path, sid: str, rel: str) -> bool:
     return True
 
 
+def pre_read_reason(root: Path, sid: str, file_path: str, who: str = "claude") -> str | None:
+    """整份读大文档时返回拦截理由，否则 None。正确性优先：同一会话同一份文档只拦第一次（给目录、引导按节读），
+    agent 坚持要整份时第二次放行。这个检查只为省 token，出任何问题都放行，不能挡住正常工作。"""
+    try:
+        hint = big_doc_read_hint(root, file_path, who)
+        return hint[1] if hint and session_first_deny(root, sid, hint[0]) else None
+    except Exception:
+        return None
+
+
 def rejected_staged(root: Path) -> list[str]:
     staged = run(["git", "diff", "--cached", "--name-only", "--diff-filter=d"], root).stdout.splitlines()
     return [s for s in staged if is_managed(s)]
@@ -619,28 +640,142 @@ class ClaudeCode(Harness):
             inp = payload.get("tool_input") or {}
             if inp.get("offset") is not None or inp.get("limit") is not None:
                 return 0   # 已经在按需读
-            try:
-                hint = big_doc_read_hint(root, str(inp.get("file_path") or ""))
-                # 正确性优先：同一会话同一份文档只拦第一次（给目录、引导按节读）；agent 坚持要整份时第二次放行
-                if hint and session_first_deny(root, sid, hint[0]):
-                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                             "permissionDecisionReason": hint[1]}}))
-            except Exception:   # 这个 hook 只是省 token，出任何问题都放行，不能挡住正常工作
-                pass
+            reason = pre_read_reason(root, sid, str(inp.get("file_path") or ""))
+            if reason:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                         "permissionDecisionReason": reason}}))
             return 0
         if event == "stop":
-            errors = guard(root, f"auto: Claude Code 回合结束 {date.today().isoformat()}")
-            if payload.get("stop_hook_active"):
-                return 0  # 已经因本 hook 续跑过一次：照常校验 + 快照，但不再拦，避免死循环
-            if errors:
-                reason = "agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
+            reason = stop_block_reason(root, sid, payload, "Claude Code")
+            if reason:
                 print(json.dumps({"decision": "block", "reason": reason}))
-                return 0
-            nudge = session_nudge(root, sid)
-            if nudge:
-                print(json.dumps({"decision": "block", "reason": nudge}))
             return 0
         print(f"claude：未知事件 {event}", file=sys.stderr)
+        return 2
+
+
+def stop_block_reason(root: Path, sid: str, payload: dict, who: str) -> str | None:
+    """Claude Code / Codex 共用的 Stop：校验（通过就快照）；要拦下时返回理由（文档坏了，或每会话一次的收尾提醒）。"""
+    errors = guard(root, f"auto: {who} 回合结束 {date.today().isoformat()}")
+    if payload.get("stop_hook_active"):
+        return None  # 已经因本 hook 续跑过一次：照常校验 + 快照，但不再拦，避免死循环
+    if errors:
+        return "agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
+    return session_nudge(root, sid)
+
+
+# ---------------------------------------------------------------- Codex
+
+# shell 里"整份读文件"的命令；管道后面接了截取 / 搜索，或带了行数参数，就算按需读
+_SHELL_READERS = {"cat", "type", "get-content", "gc", "more", "bat"}
+_SHELL_LIMITERS = re.compile(r"^(select-object|select|head|tail|select-string|sls|grep|rg|findstr|sed|awk|"
+                             r"where-object|measure-object|wc|less)$", re.I)
+_SHELL_RANGE_FLAGS = re.compile(r"^-(totalcount|head|tail|first|last|skip)$", re.I)
+
+
+def shell_whole_reads(command: str) -> list[str]:
+    """从一条 shell 命令里找出"不带范围整份读"的 .md 路径（Codex 没有读文件工具，都走 shell）。"""
+    out = []
+    for pipeline in re.split(r"\s*(?:;|&&|\|\||\r?\n)\s*", command or ""):
+        stages = [s.strip() for s in re.split(r"(?<!\|)\|(?!\|)", pipeline) if s.strip()]
+        if not stages:
+            continue
+        try:
+            first = shlex.split(stages[0], posix=False)
+        except ValueError:
+            first = stages[0].split()
+        if not first or first[0].lower().lstrip("&").strip() not in _SHELL_READERS:
+            continue
+        if any(_SHELL_LIMITERS.match((s.split() or [""])[0]) for s in stages[1:]):
+            continue
+        args = [a.strip("'\"") for a in first[1:]]
+        if any(_SHELL_RANGE_FLAGS.match(a) for a in args):
+            continue
+        out += [a for a in args if a.lower().endswith(".md") and not a.startswith("-")]
+    return out
+
+
+@register
+class Codex(Harness):
+    name = "codex"
+    summary = ("Codex：SessionStart 注入 STATE.md + 最近决策 + git 实况；PreToolUse:Bash 拦 shell 整份读大文档（回给章节目录）；"
+               "Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒。首次需在 Codex 里用 /hooks 信任")
+    managed = [".codex/hooks.json"]
+    ignore = ["/.codex/hooks.json"]   # 只忽略这一份：.codex/config.toml 项目可能想进主仓库
+    # 事件 → (子命令, matcher, 额外字段)。Codex 默认只收 2500 token 的注入，正确性优先：传全文
+    EVENTS = {"SessionStart": ("session-start", "startup|resume|clear|compact", {"additionalContextLimit": 0}),
+              "PreToolUse": ("pre-read", "^Bash$", {}),
+              "Stop": ("stop", None, {"statusMessage": "agent-docs 检查文档"})}
+    STATE_KEYS = {"SessionStart": "session_start", "PreToolUse": "pre_tool_use", "Stop": "stop"}
+
+    def detect(self, root: Path) -> bool:
+        return (root / ".codex").exists() or shutil.which("codex") is not None or (Path.home() / ".codex").exists()
+
+    def install(self, root: Path) -> str:
+        hp = root / ".codex" / "hooks.json"
+        data = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
+        hooks = data.setdefault("hooks", {})
+        # 命令写项目根的绝对路径：hook 的工作目录是会话 cwd（可能是子目录），且各家 shell 都认带引号的绝对路径。
+        # Codex 按命令的哈希记"已信任"，所以命令要稳定；我们的条目追加在最后，不挪动用户已信任的条目的位置。
+        prefix = root.resolve().as_posix() + "/"
+        positions = {}
+        for event, (sub, matcher, extra) in self.EVENTS.items():
+            groups = []
+            for g in hooks.get(event, []):
+                kept = [h for h in g.get("hooks", []) if TOOL_REL not in h.get("command", "")]
+                if kept:
+                    groups.append({**g, "hooks": kept})
+            h = {"type": "command", "command": hook_command(prefix, self.name, sub), "timeout": 60, **extra}
+            groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [h]})
+            positions[event] = len(groups) - 1
+            hooks[event] = groups
+        write_text(hp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return ".codex/hooks.json（SessionStart、PreToolUse:Bash、Stop）" + self._trust_note(root, hp, positions)
+
+    def _trust_note(self, root: Path, hp: Path, positions: dict) -> str:
+        """只读检查 Codex 的信任记录（不替用户写：那等于绕过它的安全审查）。"""
+        cfg = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+        try:
+            text = cfg.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        keys = [f"{hp.resolve()}:{self.STATE_KEYS[e]}:{i}:0" for e, i in positions.items()]
+        if all(k in text for k in keys):
+            return "；Codex 里已有信任记录（命令变了时 Codex 会提示重新信任）"
+        proj = "" if str(root.resolve()) in text else "先把本项目设为受信任，"
+        return f"；注意：需要在 Codex 里{proj}运行 /hooks 信任这 3 个 agent-docs hook，否则不会执行"
+
+    def handle(self, event: str, root: Path, payload: dict) -> int:
+        # 输出一律 ASCII 转义：Windows 上 hook 的管道可能按 GBK 解码
+        sid = str(payload.get("session_id") or "")
+        if event == "session-start":
+            session_begin(root, sid)
+            ctx = state_context(root)
+            if ctx:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
+            return 0
+        if event == "pre-read":
+            inp = payload.get("tool_input") or {}
+            cwd = Path(str(payload.get("cwd") or root))
+            reasons = []
+            try:
+                for f in shell_whole_reads(str(inp.get("command") or "")):
+                    p = Path(f)
+                    r = pre_read_reason(root, sid, str(p if p.is_absolute() else cwd / p), "codex")
+                    if r:
+                        reasons.append(r)
+            except Exception:   # 只为省 token：出任何问题都放行
+                reasons = []
+            if reasons:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                         "permissionDecisionReason": "\n\n".join(reasons)}}))
+            return 0
+        if event == "stop":
+            reason = stop_block_reason(root, sid, payload, "Codex")
+            if reason:
+                print(json.dumps({"decision": "block", "reason": reason}))
+            return 0
+        print(f"codex：未知事件 {event}", file=sys.stderr)
         return 2
 
 
@@ -649,9 +784,12 @@ class ClaudeCode(Harness):
 @register
 class Antigravity(Harness):
     name = "antigravity"
-    summary = "Antigravity：SessionStart 注入 STATE.md + git 实况；Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒"
+    summary = ("Antigravity：SessionStart 注入 STATE.md + 最近决策 + git 实况；PreToolUse 拦整份读大文档（回给章节目录）；"
+               "Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒")
     # .agents/hooks.json 已在 CORE_MANAGED 的 .agents 与 CORE_IGNORE 的 /.agents/ 下
-    EVENTS = {"SessionStart": "session-start", "Stop": "stop"}
+    # 事件 → (子命令, matcher)；读文件工具 CLI 里叫 read_file（Path/StartLine/EndLine），文档里叫 view_file（AbsolutePath）
+    EVENTS = {"SessionStart": ("session-start", None), "PreToolUse": ("pre-read", "read_file|view_file"),
+              "Stop": ("stop", None)}
     HOOK_NAME = "agent-docs"
 
     def install(self, root: Path) -> str:
@@ -659,16 +797,50 @@ class Antigravity(Harness):
         hooks = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
         # Antigravity 的 hooks.json 顶层按 hook 名分块；只覆写 agent-docs 这一块，保留用户的其他 hook。
         # 执行时的工作目录是 hooks.json 所在目录（.agents/），因此相对路径从 ../ 回到项目根。
-        hooks[self.HOOK_NAME] = {
-            event: [{"type": "command", "command": hook_command("../", self.name, sub), "timeout": 60}]
-            for event, sub in self.EVENTS.items()
-        }
+        # 生命周期事件直接列 handler；PreToolUse 要包一层 matcher。
+        block = {}
+        for event, (sub, matcher) in self.EVENTS.items():
+            h = {"type": "command", "command": hook_command("../", self.name, sub), "timeout": 60}
+            block[event] = [{"matcher": matcher, "hooks": [h]}] if matcher else [h]
+        hooks[self.HOOK_NAME] = block
         write_text(hp, json.dumps(hooks, ensure_ascii=False, indent=2) + "\n")
-        return ".agents/hooks.json（SessionStart、Stop）"
+        return ".agents/hooks.json（SessionStart、PreToolUse:read_file、Stop）"
+
+    @staticmethod
+    def _is_continuation(root: Path, sid: str, payload: dict) -> bool:
+        """这次 Stop 是不是我们上一次拦下后的续跑。实测 continuationActive 续跑时仍是 False，
+        可靠的是 executionNum（同一对话每次执行 +1）：上次在 N 拦下，这次是 N+1 就是续跑。"""
+        if payload.get("continuationActive"):
+            return True
+        n = payload.get("executionNum")
+        if not isinstance(n, int):
+            return False
+        if not sid:
+            return n > 0   # 记不了会话：宁可少拦，不能死循环
+        _, data = _sessions(root)
+        return (data.get(sid) or {}).get("blocked_at") == n - 1
+
+    @staticmethod
+    def _remember_block(root: Path, sid: str, payload: dict) -> None:
+        n = payload.get("executionNum")
+        if not sid or not isinstance(n, int) or not (root / ".agentdocs.git").exists():
+            return
+        sf, data = _sessions(root)
+        data.setdefault(sid, {})["blocked_at"] = n
+        data = dict(list(data.items())[-MAX_SESSIONS:])
+        sf.write_text(json.dumps(data), encoding="utf-8")
 
     def handle(self, event: str, root: Path, payload: dict) -> int:
         # 输出一律 ASCII 转义：Windows 上 hook 的管道可能按 GBK 解码
         sid = str(payload.get("conversationId") or "")
+        if event == "pre-read":
+            tc = payload.get("toolCall") or {}
+            args = tc.get("args") or {}
+            reason = None
+            if args.get("StartLine") is None and args.get("EndLine") is None:
+                reason = pre_read_reason(root, sid, str(args.get("Path") or args.get("AbsolutePath") or ""), "antigravity")
+            print(json.dumps({"decision": "deny", "reason": reason} if reason else {"decision": "allow"}))
+            return 0
         if event == "session-start":
             session_begin(root, sid)
             ctx = state_context(root)
@@ -683,13 +855,15 @@ class Antigravity(Harness):
                 print(json.dumps({"decision": "allow"}))
                 return 0
             errors = guard(root, f"auto: Antigravity 回合结束 {date.today().isoformat()}")
-            if not payload.get("continuationActive"):
+            if not self._is_continuation(root, sid, payload):   # 续跑那一回合照常校验 + 快照，但不再拦，避免死循环
                 if errors:
                     reason = "agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
+                    self._remember_block(root, sid, payload)
                     print(json.dumps({"decision": "continue", "reason": reason}))
                     return 0
                 nudge = session_nudge(root, sid)
                 if nudge:
+                    self._remember_block(root, sid, payload)
                     print(json.dumps({"decision": "continue", "reason": nudge}))
                     return 0
             print(json.dumps({"decision": "allow"}))

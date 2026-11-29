@@ -57,7 +57,7 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 
 按需阅读（只读需要的那一节）：`toc [路径]`（不带路径是文档地图；带路径列章节 + 行号，Markdown 按标题、代码按定义，标出偏长的节）、`find 关键词 [路径]`（命中按所在章节归组）、`show 路径 [节号|标题关键词|L起-止]`（只打印一节，附面包屑、导语、同级节；超过 150 行的文档不带节时只给目录）。
 
-在项目里用副本：`python .agents/agentdocs/agentdocs.py context | check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,git] | harnesses`。`context` 打印 STATE.md + 实时 git 信息（分支、最近提交、未提交改动、STATE 是否过时），给没有 SessionStart hook 的工具开工时用。`check` 只扫描受管文档（不扫外部抓取/数据目录），并支持在 `INDEX.md` 接近 40 行时通过 `archive*.md` 或子目录 `INDEX.md` 登记下级文档。
+在项目里用副本：`python .agents/agentdocs/agentdocs.py context | check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,codex,git] | harnesses`。`context` 打印 STATE.md + 实时 git 信息（分支、最近提交、未提交改动、STATE 是否过时），给没有 SessionStart hook 的工具开工时用。`check` 只扫描受管文档（不扫外部抓取/数据目录），并支持在 `INDEX.md` 接近 40 行时通过 `archive*.md` 或子目录 `INDEX.md` 登记下级文档。
 
 **改了本体之后**：跑测试，`install-skill` 更新各 harness 里的技能包，再对每个用到它的项目 `sync`。改版本号时同步改 `SKILL.md` 的 `metadata.version`（有测试盯着）。
 
@@ -68,7 +68,8 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 | `AGENTS.md`（`CLAUDE.md` 的 `@AGENTS.md`、`GEMINI.md` 的 `@./AGENTS.md` 转发） | Claude Code、Codex、Cursor、Copilot、Gemini CLI、Antigravity | 规则本身：路由、硬约束（含交付前必测）、收尾协议 |
 | `.agents/skills/handoff`（`.claude/skills/handoff` 转发） | 支持 Agent Skills 标准的工具 | 收尾步骤 |
 | harness `claude` | Claude Code | SessionStart 注入 STATE.md + 最近决策 + git 实况（STATE 过时会报警）；PreToolUse 对"不带 offset/limit 整份 Read 超过 300 行的受管文档"每个会话每份先拦一次，拦截理由里直接给章节目录、要求把相关节都读到；再 Read 一次整份就放行（正确性优先：拿不准时宁可整份读）。代码文件不管；Stop 校验，不通过就拦下让它修，通过就快照；会话改了代码而 `docs/state/` 没动时提醒一次 |
-| harness `antigravity` | Antigravity（含 agy CLI） | 同上 |
+| harness `antigravity` | Antigravity（含 agy CLI） | 同上（读文件工具是 `read_file` / `view_file`） |
+| harness `codex` | Codex CLI / IDE | 同上，写在 `.codex/hooks.json`：SessionStart 注入（不截断）；PreToolUse:Bash 解析 shell 命令，`cat` / `Get-Content` 等整份读大文档时同样先拦一次（带 `-TotalCount` / `head` / `sed -n` / `rg` 之类的放行）；Stop 校验 + 快照 + 提醒。**Codex 只在受信任项目里加载项目 hook，且每个 hook 要在 `/hooks` 里信任一次**，命令变了要重新信任；工具只读 `~/.codex/config.toml` 提醒，不替你写信任 |
 | harness `git` | **任何**会 commit 的工具和人 | pre-commit 拒绝文档入主仓库；校验通过就快照 |
 | `.agentdocs.git` | 全部 | 被谁改坏都能 `restore` |
 
@@ -93,11 +94,11 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 
 ```python
 @register
-class Codex(Harness):
-    name = "codex"
-    summary = "Codex：……"
-    managed = [".codex/hooks.json"]   # 它在项目里的配置：跟文档一起快照、不进主仓库
-    ignore = ["/.codex/"]             # 对应 .gitignore 行（sync 会补上）
+class Foo(Harness):
+    name = "foo"
+    summary = "Foo：……"
+    managed = [".foo/hooks.json"]     # 它在项目里的配置：跟文档一起快照、不进主仓库
+    ignore = ["/.foo/hooks.json"]     # 对应 .gitignore 行（sync 会补上）
     reads_stdin = True                # hook 的 stdin 有没有 JSON payload
 
     def detect(self, root): ...       # 默认安装与否
@@ -119,7 +120,11 @@ hook 命令统一写成 `python "<项目根>/.agents/agentdocs/agentdocs.py" hoo
 
 - 在 git hook 里调用文档仓库的 git，必须去掉 `GIT_INDEX_FILE` 等变量，否则文档会被写进主仓库索引（`dgit()` 已处理）
 - hook 输出 JSON 用 ASCII 转义：Windows 上 hook 管道可能按 GBK 解码
-- 带"拦下"语义的事件要有防死循环的出口（Claude 的 `stop_hook_active`、Antigravity 的 `continuationActive`）；续跑那一回合仍要校验 + 快照，只是不再拦
+- 带"拦下"语义的事件要有防死循环的出口（Claude 的 `stop_hook_active`）；续跑那一回合仍要校验 + 快照，只是不再拦。Antigravity 实测续跑时 `continuationActive` 仍是 False（文档也没写这个字段），可靠的是 `executionNum`（同一对话每次执行 +1）：记下拦截时的 N，下次是 N+1 就放行
+- Antigravity CLI 的读文件工具叫 `read_file`（参数 `Path` / `StartLine` / `EndLine`），和官方文档里的 `view_file`（`AbsolutePath`）不一样，matcher 两个都写；PreToolUse 的 deny 理由会作为工具错误回给模型
+- Codex 只有 shell 工具，读文件就是跑 `Get-Content` / `cat`（Windows 上是 `pwsh -Command "Get-Content -Raw -LiteralPath 'docs\x.md'"`），所以 PreToolUse 只能挂 `^Bash$` 再解析命令：只拦"读命令 + 没有行数参数 + 没接过滤/截断管道"的整份读，`| Select-String`、`| Select-Object -First`、`sed -n`、`rg` 都放行。拦截理由要用各 harness 自己的工具说法（`READ_HOW`），否则 agent 照着做不到
+- Codex 的项目 hook 要项目受信任且每个 hook 在 `/hooks` 里信任过才执行，信任按命令哈希记，命令一变就要重新信任。所以 hook 命令只含项目路径和子命令，升级版本、`sync` 都不改它；工具只读 `~/.codex/config.toml` 判断要不要提醒，绝不替用户写信任
+- 用 `codex exec` 实测：`--dangerously-bypass-hook-trust` 跳过 hook 信任，项目信任用 `-c "projects={'<Windows 路径>'={trust_level=\"trusted\"}}"`（TOML 字面量字符串；点号路径写法和双引号转义都不认），stdin 接 `/dev/null`。别加 `-s workspace-write`：Windows 上会让所有命令 "blocked by policy"
 - hook 的 stdin 按字节读再按 UTF-8（replace）解码：Windows 上 Antigravity 传来的 `lastUserInput` 是 GBK，按文本读会整体失败、丢掉 `conversationId`
 - Claude Code 的 hook 不要写 `"shell": "bash"`：Windows 上独立 CLI 找不到 Git Bash（如装在非默认路径）时整个 hook 直接失败、注入和校验全部静默失效。改用 `${CLAUDE_PROJECT_DIR}`（Claude Code 自己替换），bash / PowerShell 都能跑
 

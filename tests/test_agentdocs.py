@@ -21,7 +21,9 @@ SKILL = HOME / "skills" / "agent-docs-init"
 TOOL = SKILL / "scripts" / "agentdocs.py"
 SHIM = HOME / "agentdocs.py"
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "PYTHONUTF8": "1"}
+       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "PYTHONUTF8": "1",
+       # 不读真实的 ~/.codex/config.toml（Codex 适配器只读它判断有没有信任记录）
+       "CODEX_HOME": str(Path(tempfile.gettempdir()) / "agentdocs-test-no-codex-home")}
 
 
 def sh(args, cwd, input=None, check=True):
@@ -73,7 +75,10 @@ class Project(unittest.TestCase):
         self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Read")
         agy_hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("agent-docs", agy_hooks)
-        self.assertEqual(set(agy_hooks["agent-docs"]), {"SessionStart", "Stop"})
+        self.assertEqual(set(agy_hooks["agent-docs"]), {"SessionStart", "PreToolUse", "Stop"})
+        pre = agy_hooks["agent-docs"]["PreToolUse"][0]
+        self.assertEqual(pre["matcher"], "read_file|view_file")
+        self.assertIn("hook antigravity pre-read", pre["hooks"][0]["command"])
         self.assertIn("hook antigravity session-start", agy_hooks["agent-docs"]["SessionStart"][0]["command"])
         self.assertIn("hook antigravity stop", agy_hooks["agent-docs"]["Stop"][0]["command"])
         self.assertIn("hook git pre-commit", (self.root / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8"))
@@ -342,6 +347,32 @@ class Project(unittest.TestCase):
         self.assertIn("只提醒一次", first["reason"])
         self.assertEqual(self.agy_raw("stop", base)["decision"], "allow")
 
+    def test_antigravity_stop_loop_guard_uses_execution_num(self):
+        """实测：Antigravity 续跑时 continuationActive 仍是 False，只有 executionNum 在涨。"""
+        self.break_docs()
+        base = {"conversationId": "c9", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False}
+        self.agy_raw("session-start", base)
+        self.assertEqual(self.agy_raw("stop", {**base, "executionNum": 0})["decision"], "continue")
+        self.assertEqual(self.agy_raw("stop", {**base, "executionNum": 1})["decision"], "allow")   # 续跑：不再拦
+        self.assertEqual(self.agy_raw("stop", {**base, "executionNum": 2})["decision"], "continue")  # 新一轮：照拦
+        # 没有会话 id：executionNum > 0 一律放行，宁可少拦不死循环
+        self.assertEqual(self.agy_raw("stop", {"terminationReason": "NO_TOOL_CALL", "executionNum": 3})["decision"], "allow")
+
+    def test_antigravity_pre_read_denies_whole_big_doc_once(self):
+        rel, lines = self.big_doc()
+        full = str(self.root / rel)
+        call = lambda args, sid="c1": self.agy_raw("pre-read", {"conversationId": sid, "toolCall": {"name": "read_file", "args": args}})
+        first = call({"Path": full})
+        self.assertEqual(first["decision"], "deny")
+        self.assertIn("### 2.1 子节21", first["reason"])
+        self.assertIn("StartLine", first["reason"])          # 用 Antigravity 自己的工具说法
+        self.assertNotIn("offset", first["reason"])
+        self.assertEqual(call({"Path": full})["decision"], "allow")                        # 坚持整份：放行
+        self.assertEqual(call({"Path": full, "StartLine": 5, "EndLine": 40}, "c2")["decision"], "allow")
+        self.assertEqual(call({"AbsolutePath": full}, "c3")["decision"], "deny")          # view_file 的参数名
+        self.assertEqual(call({"Path": str(self.root / "docs/state/STATE.md")}, "c4")["decision"], "allow")
+        self.assertEqual(self.agy_raw("pre-read", {})["decision"], "allow")
+
     def test_antigravity_command_runs_from_agents_dir(self):
         """Antigravity 执行 hook 时 cwd 是 hooks.json 所在目录（.agents/），验证生成的命令可直接运行。"""
         hooks = json.loads((self.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
@@ -351,6 +382,89 @@ class Project(unittest.TestCase):
         self.assertEqual(r.returncode, 0, f"{cmd} 失败：\n{r.stdout}\n{r.stderr}")
         ctx = json.loads(r.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("项目当前状态", ctx)
+
+    # ---------------------------------------------------------------- Codex
+    def codex(self, event, **payload):
+        out = self.tool("hook", "codex", event, input=json.dumps(payload)).stdout
+        out.encode("ascii")
+        return json.loads(out) if out.strip() else None
+
+    def test_codex_install_merges_and_is_idempotent(self):
+        hp = self.root / ".codex" / "hooks.json"
+        hp.parent.mkdir(exist_ok=True)
+        hp.write_text(json.dumps({"description": "mine", "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook codex"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}), encoding="utf-8")
+        out = self.tool("install-hooks", "--only", "codex").stdout
+        self.assertIn("/hooks", out)                                       # 提醒去 Codex 里信任
+        self.tool("install-hooks", "--only", "codex")                      # 幂等
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        self.assertEqual(data["description"], "mine")
+        h = data["hooks"]
+        self.assertEqual(set(h), {"SessionStart", "PreToolUse", "Stop"})
+        # 用户的条目留在原位（Codex 按位置 + 哈希记信任），我们的追加在后面且只有一份
+        self.assertEqual(h["PreToolUse"][0]["hooks"][0]["command"], "rtk hook codex")
+        self.assertEqual(h["Stop"][0]["hooks"][0]["command"], "echo mine")
+        self.assertEqual([len(h[e]) for e in ("SessionStart", "PreToolUse", "Stop")], [1, 2, 2])
+        self.assertEqual(h["PreToolUse"][1]["matcher"], "^Bash$")
+        ss = h["SessionStart"][0]
+        self.assertEqual(ss["matcher"], "startup|resume|clear|compact")
+        self.assertEqual(ss["hooks"][0]["additionalContextLimit"], 0)     # 正确性优先：注入全文
+        cmd = h["Stop"][1]["hooks"][0]["command"]
+        self.assertIn(self.root.resolve().as_posix() + "/.agents/agentdocs/agentdocs.py", cmd)   # 绝对路径
+        self.assertTrue(cmd.endswith("hook codex stop"))
+        # 从子目录（Codex 的会话 cwd）直接跑这条命令也能注入
+        sub = self.root / "src"; sub.mkdir()
+        r = subprocess.run(ss["hooks"][0]["command"], cwd=sub, input="{}", shell=True, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", env=ENV)
+        self.assertIn("项目当前状态", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+        # 有信任记录时不再提醒
+        home = self.root / "codexhome"; home.mkdir()
+        keys = [f"[hooks.state.'{hp.resolve()}:{k}:{i}:0']" for k, i in
+                (("session_start", 0), ("pre_tool_use", 1), ("stop", 1))]
+        toml = "".join(k + '\ntrusted_hash = "sha256:x"\n' for k in keys)
+        (home / "config.toml").write_text(toml, encoding="utf-8")
+        r = subprocess.run([sys.executable, str(self.copy), "install-hooks", "--only", "codex"], cwd=self.root,
+                           capture_output=True, text=True, encoding="utf-8", env={**ENV, "CODEX_HOME": str(home)})
+        self.assertIn("已有信任记录", r.stdout)
+
+    def test_codex_session_start_and_stop(self):
+        out = self.codex("session-start", session_id="x1", source="startup")
+        self.assertIn("项目当前状态", out["hookSpecificOutput"]["additionalContext"])
+        with open(self.root / "docs" / "state" / "STATE.md", "a", encoding="utf-8") as f:
+            f.write("y\n")
+        self.assertIsNone(self.codex("stop", session_id="x1", stop_hook_active=False))
+        self.assertIn("Codex 回合结束", self.doc_log())
+        self.break_docs()
+        out = self.codex("stop", session_id="x1", stop_hook_active=False)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("docs/nope.md", out["reason"])
+        self.assertIsNone(self.codex("stop", session_id="x1", stop_hook_active=True))   # 续跑：不再拦
+
+    def test_codex_pre_read_parses_shell_commands(self):
+        rel, lines = self.big_doc()
+        full = str(self.root / rel)
+        deny = [f"Get-Content {rel}", f'Get-Content -Raw -Path "{rel}"', f"cat {rel}", f"cat -n {rel}",
+                f"Get-Content '{full}' -Encoding utf8", f"git status; gc {rel}", f"cat {rel} | python fmt.py"]
+        allow = [f"Get-Content {rel} -TotalCount 50", f"Get-Content {rel} | Select-Object -Skip 100 -First 50",
+                 f"sed -n '1,80p' {rel}", f"rg 暴击 {rel}", f"cat {rel} | head -50",
+                 f"python .agents/agentdocs/agentdocs.py show {rel} 2", "cat docs/state/STATE.md", "cat nope.md", "ls docs"]
+        for i, cmd in enumerate(deny):
+            out = self.codex("pre-read", session_id=f"d{i}", cwd=str(self.root), tool_name="Bash", tool_input={"command": cmd})
+            self.assertEqual((out or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny", cmd)
+        for i, cmd in enumerate(allow):
+            self.assertIsNone(self.codex("pre-read", session_id=f"a{i}", cwd=str(self.root), tool_name="Bash",
+                                         tool_input={"command": cmd}), cmd)
+        # 同一会话第二次整份读放行；没有会话 id 不拦
+        self.assertIsNone(self.codex("pre-read", session_id="d0", cwd=str(self.root), tool_input={"command": deny[0]}))
+        self.assertIsNone(self.codex("pre-read", cwd=str(self.root), tool_input={"command": deny[0]}))
+        # 会话 cwd 是子目录时按 cwd 解析相对路径
+        (self.root / "src").mkdir()
+        out = self.codex("pre-read", session_id="s9", cwd=str(self.root / "src"), tool_input={"command": f"cat ../{rel}"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("Select-Object", reason)               # 用 shell 的说法，不提 Read 工具
+        self.assertNotIn("Read 的", reason)
 
     # ---------------------------------------------------------------- restore / sync
     def test_restore(self):
