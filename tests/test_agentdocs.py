@@ -34,10 +34,13 @@ def sh(args, cwd, input=None, check=True):
     return r
 
 
-class Project(unittest.TestCase):
+class ProjectCase(unittest.TestCase):
+    """一个刚 init 好的临时项目。DIRNAME 改成带中文和空格的，就顺带覆盖这类路径。"""
+    DIRNAME = "demo"
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="agentdocs-test-"))
-        self.root = self.tmp / "demo"
+        self.root = self.tmp / self.DIRNAME
         self.root.mkdir()
         sh(["git", "init", "-q"], self.root)
         (self.root / "app.py").write_text("print(1)\n", encoding="utf-8")
@@ -62,6 +65,11 @@ class Project(unittest.TestCase):
         with open(self.root / "AGENTS.md", "a", encoding="utf-8") as f:
             f.write("\n[坏链](docs/nope.md)\n")
 
+    def sync(self):
+        return sh([sys.executable, str(TOOL), "-C", str(self.root), "sync"], self.root)
+
+
+class Project(ProjectCase):
     # ---------------------------------------------------------------- init
     def test_init(self):
         self.assertTrue(self.copy.exists())
@@ -609,6 +617,172 @@ class Project(unittest.TestCase):
         r2 = self.tool("check", check=False)
         self.assertNotEqual(r2.returncode, 0)
         self.assertIn("未登记：docs/state/journal/2026-11-02-hidden.md", r2.stdout)
+
+
+class PathsAndEncodings(ProjectCase):
+    """路径带中文 / 空格，文件是 CRLF、带 BOM 或不是 UTF-8。"""
+    DIRNAME = "我的 项目"
+
+    def write(self, rel, data):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return p
+
+    def test_precommit_rejects_docs_with_non_ascii_names(self):
+        """git 默认把中文路径转义成 "docs/\\346…"，按前缀判断会漏掉，文档就进了主仓库。"""
+        self.write("docs/state/journal/2026-12-01-主题 一.md", "# x\n")
+        sh(["git", "add", "-f", "docs/state/journal/2026-12-01-主题 一.md"], self.root)
+        r = sh(["git", "commit", "-qm", "x"], self.root, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("2026-12-01-主题 一.md", r.stdout + r.stderr)
+        # 提示里的命令照抄就能用：没被跟踪的入口不能列进去，否则 git 整条报错
+        cmd = re.search(r"处理：(git restore --staged -- .*?)（", r.stdout + r.stderr).group(1)
+        sh(cmd.split(), self.root)
+        self.assertEqual(sh(["git", "diff", "--cached", "--name-only"], self.root).stdout, "")
+
+    def test_check_reports_tracked_docs_with_working_command(self):
+        self.write("docs/state/设计 稿.md", "# x\n")
+        sh(["git", "add", "-f", "docs/state/设计 稿.md"], self.root)
+        out = self.tool("check", check=False).stdout
+        self.assertIn("主仓库仍跟踪受管文档（文档不进主 git）：docs/state/设计 稿.md", out)
+        sh(re.search(r"执行 (git rm -r --cached -- .*)", out).group(1).split(), self.root)
+        self.assertNotIn("仍跟踪", self.tool("check", check=False).stdout)
+
+    def test_context_shows_non_ascii_changes(self):
+        self.write("源码 一.py", "x\n")
+        self.write("旧.py", "print('一段足够长、改名后还认得出来的内容')\n")
+        sh(["git", "add", "旧.py"], self.root)
+        sh(["git", "commit", "-qm", "加文件"], self.root)
+        sh(["git", "mv", "旧.py", "新 名.py"], self.root)
+        out = self.tool("context").stdout
+        self.assertIn("源码 一.py", out)
+        self.assertIn("R 新 名.py", out)
+        self.assertNotIn("旧.py", out)
+
+    def test_links_with_spaces_and_percent_encoding(self):
+        self.write("docs/state/设计 说明.md", "# a\n")
+        self.write("docs/state/b (1).md", "# b\n")
+        self.write("docs/state/c.md", "# c\n")
+        index = self.root / "docs" / "state" / "INDEX.md"
+        base = index.read_text(encoding="utf-8")
+        index.write_text(base + "\n- [a](设计%20说明.md)\n- [b](<b (1).md>)\n- [c](c.md \"标题\")\n", encoding="utf-8")
+        self.assertEqual(self.tool("check").returncode, 0)
+        index.write_text(base + "\n- [a](<设计 说明.md>)\n- [b](b%20(1).md)\n- [c](c.md)\n- [外链](HTTPS://example.invalid/x)\n",
+                         encoding="utf-8")
+        self.assertEqual(self.tool("check").returncode, 0)
+        index.write_text(base + "\n- [a](<设计 说明2.md>)\n", encoding="utf-8")
+        out = self.tool("check", check=False).stdout
+        self.assertIn("死链：docs/state/INDEX.md → 设计 说明2.md", out)
+        self.assertIn("未登记：docs/state/设计 说明.md", out)
+
+    def test_check_skips_tool_dirs_inside_docs(self):
+        self.write("docs/.obsidian/x.md", "[坏](nope.md)\n")
+        self.write("docs/node_modules/pkg/README.md", "[坏](nope.md)\n")
+        self.assertEqual(self.tool("check").returncode, 0)
+
+    def test_non_utf8_doc_is_reported_and_never_blocks_main_commit(self):
+        self.write("docs/state/STATE.md", "# 项目当前状态\n".encode("gbk"))
+        r = self.tool("check", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("编码不是 UTF-8：docs/state/STATE.md", r.stdout)
+        (self.root / "app.py").write_text("print(2)\n", encoding="utf-8")
+        sh(["git", "commit", "-qam", "code"], self.root)
+        self.assertIn("additionalContext", self.tool("hook", "claude", "session-start", input="{}").stdout)
+        self.assertEqual(json.loads(self.tool("hook", "claude", "stop", input="{}").stdout)["decision"], "block")
+
+    def test_mode_switch_keeps_crlf_and_bom(self):
+        gi, agents = self.root / ".gitignore", self.root / "AGENTS.md"
+        gi.write_bytes("# 我的\n*.log\n".encode("gbk") + gi.read_bytes() + b"build/\n")
+        for p in (gi, agents):
+            p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+        agents.write_bytes(b"\xef\xbb\xbf" + agents.read_bytes())
+        before = gi.read_bytes(), agents.read_bytes()
+        self.tool("track-docs", "on")
+        self.assertNotEqual((gi.read_bytes(), agents.read_bytes()), before)
+        for p in (gi, agents):
+            self.assertEqual(p.read_bytes().count(b"\n"), p.read_bytes().count(b"\r\n"), p)
+        self.assertTrue(gi.read_bytes().startswith("# 我的\r\n*.log\r\n".encode("gbk")))
+        self.assertTrue(gi.read_bytes().endswith(b"build/\r\n"))
+        self.tool("track-docs", "off")
+        self.assertEqual((gi.read_bytes(), agents.read_bytes()), before)   # 来回切一次，逐字节还原
+
+    def test_gitignore_without_trailing_newline(self):
+        gi = self.root / ".gitignore"
+        gi.write_bytes(b"*.log")
+        self.sync()
+        lines = gi.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "*.log")
+        self.assertIn("/AGENTS.md", lines)
+        once = gi.read_bytes()
+        self.sync()
+        self.assertEqual(gi.read_bytes(), once)
+
+    def test_hook_configs_keep_bom_crlf_and_user_formatting(self):
+        sp = self.write(".claude/settings.json", b'\xef\xbb\xbf{\r\n    "env": {"A": "\xe4\xb8\xad"}\r\n}\r\n')
+        self.tool("install-hooks", "--only", "claude")
+        raw = sp.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf{"))
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+        data = json.loads(raw.decode("utf-8-sig"))
+        self.assertEqual(data["env"], {"A": "中"})
+        self.assertIn("Stop", data["hooks"])
+        # 内容没变就不重写：用户自己的缩进保得住
+        mine = json.dumps(data, ensure_ascii=False, indent=8).encode("utf-8")
+        sp.write_bytes(mine)
+        self.tool("install-hooks", "--only", "claude")
+        self.assertEqual(sp.read_bytes(), mine)
+
+    def test_unreadable_hook_config_is_left_alone(self):
+        bad = b'{ // \xe6\xb3\xa8\n  "env": {}, }\n'
+        self.write(".claude/settings.json", bad)
+        odd = b'{"hooks": {"Stop": "nope"}}'
+        self.write(".codex/hooks.json", odd)
+        r = self.tool("install-hooks", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("不是合法的 JSON", r.stdout)
+        self.assertIn("结构看不懂", r.stdout)
+        self.assertIn("[git] .git/hooks/pre-commit", r.stdout)     # 其他工具照装
+        self.assertEqual((self.root / ".claude/settings.json").read_bytes(), bad)
+        self.assertEqual((self.root / ".codex/hooks.json").read_bytes(), odd)
+        self.assertIn("已快照", self.sync().stdout)                 # sync 也不会半途崩掉
+
+    def test_users_own_call_to_the_tool_survives_sync(self):
+        sp = self.root / ".claude" / "settings.json"
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        mine = {"hooks": [{"type": "command", "command": "python .agents/agentdocs/agentdocs.py snapshot -m mine"}]}
+        data["hooks"]["Stop"].append(mine)
+        sp.write_text(json.dumps(data), encoding="utf-8")
+        self.sync()
+        stop = json.loads(sp.read_text(encoding="utf-8"))["hooks"]["Stop"]
+        self.assertIn(mine, stop)
+        self.assertEqual(len(stop), 2)
+
+    # ---------------------------------------------------------------- toc / show / find
+    def test_show_bare_number_is_a_section(self):
+        self.write("docs/state/d.md", "# T\n\n导语\n\n## 1. one\n第一节\n\n## 2. two\n第二节\n")
+        out = self.tool("show", "docs/state/d.md", "2").stdout
+        self.assertIn("第二节", out)
+        self.assertNotIn("第一节", out)
+        self.assertIn("    3  导语", self.tool("show", "docs/state/d.md", "3").stdout)   # 没有第 3 节：当行号
+        self.assertIn("    2  ", self.tool("show", "docs/state/d.md", "L2").stdout)
+        r = self.tool("show", "docs/state/d.md", "L99", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("只有 9 行", r.stdout)
+
+    def test_outline_fences_and_line_numbers(self):
+        self.write("docs/state/d.md", "\ufeff# T\n\n```x``` 行内\n\f换\u2028页\n## 二\n````md\n```\n## 不是标题\n```\n## 也不是\n````\n## 三\n")
+        out = self.tool("toc", "docs/state/d.md").stdout
+        self.assertIn("（12 行）", out)
+        self.assertIn("L1-12  # T", out)          # BOM 后面的标题也认得
+        self.assertIn("L5-11  ## 二", out)
+        self.assertIn("L12-12  ## 三", out)
+        self.assertNotIn("不是", out)
+
+    def test_find_in_missing_path(self):
+        r = self.tool("find", "x", "docs/没有这个", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("找不到路径", r.stdout)
 
 
 class Skill(unittest.TestCase):

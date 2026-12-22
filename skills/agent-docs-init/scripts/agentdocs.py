@@ -46,6 +46,7 @@ import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import unquote
 
 VERSION = "0.5.1"
 HERE = Path(__file__).resolve()
@@ -70,7 +71,8 @@ DEFAULT_SKILL_TARGETS = ["claude", "agents"]
 
 CORE_MANAGED = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs", ".agents"]
 CORE_IGNORE = ["/AGENTS.md", "/CLAUDE.md", "/GEMINI.md", "/docs/", "/.agents/", "/.agentdocs.git/"]
-LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+# [文字](路径)、[文字](<带空格的 路径>)、[文字](路径 "标题")；路径里允许成对的括号
+LINK_RE = re.compile(r"""\[[^\]]*\]\(\s*(?:<([^<>\n]+)>|((?:[^()<>\s]|\([^()\s]*\))+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)""")
 SKIP_DIRS = {".git", ".agentdocs.git", "node_modules", ".venv", "venv", "worktrees"}
 LIMITS = {"AGENTS.md": 80, "docs/state/STATE.md": 60}
 
@@ -116,9 +118,72 @@ def dgit(root: Path, *args: str, check: bool = False) -> subprocess.CompletedPro
     return run(["git", f"--git-dir={root / '.agentdocs.git'}", f"--work-tree={root}", *args], root, check, env)
 
 
+def git_paths(root: Path, *args: str) -> list[str]:
+    """跑 git 的列路径命令（args 里要带 -z），按 NUL 切开。
+    不用 -z 时，中文或带空格的路径会被加引号、转义成 \\346\\226…，按前缀判断就会漏掉它们。"""
+    return [s for s in run(["git", *args], root).stdout.split("\0") if s]
+
+
+def git_status(root: Path) -> list[tuple[str, str]]:
+    """主仓库的未提交改动：[(两位状态码, 路径)]；改名只取新路径。"""
+    out = []
+    parts = iter(run(["git", "status", "--porcelain=v1", "-z", "-uall"], root).stdout.split("\0"))
+    for e in parts:
+        if not e:
+            continue
+        out.append((e[:2], e[3:]))
+        if "R" in e[:2] or "C" in e[:2]:
+            next(parts, None)   # 改名 / 复制后面多跟一段原路径
+    return out
+
+
+def quote_paths(paths: list[str]) -> str:
+    """拼进给人复制的命令里：带空格等字符的路径加引号。"""
+    return " ".join(p if re.fullmatch(r"[\w./+@%=:,-]+", p) else f'"{p}"' for p in paths)
+
+
+def managed_roots(paths: list[str]) -> list[str]:
+    """这些路径落在哪几个受管入口下（给人复制的 git 命令用：列出没被跟踪的入口，git 会整条报错）。"""
+    return [m for m in managed() if any(p == m or p.startswith(m + "/") for p in paths)]
+
+
 def write_text(p: Path, text: str) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text, encoding="utf-8", newline="\n")
+
+
+def read_doc(p: Path) -> str:
+    """读文档：去掉 BOM，坏字节用替换符代替。编码问题由 check 报，不能让一份坏文件弄垮 hook。"""
+    return p.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def lines_of(text: str) -> list[str]:
+    """只按换行分行。str.splitlines 遇到换页符、U+2028 也会断开，行号就和编辑器、sed 对不上。"""
+    out = text.split("\n")
+    return out[:-1] if out[-1] == "" else out
+
+
+# 改写用户已有的文件（.gitignore、AGENTS.md、各 harness 的 JSON）时用下面这几个：
+# 换行符、BOM、非 UTF-8 的字节都原样保留，只动要改的行
+def read_raw(p: Path) -> str:
+    return p.read_bytes().decode("utf-8", "surrogateescape") if p.exists() else ""
+
+
+def write_raw(p: Path, text: str) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(text.encode("utf-8", "surrogateescape"))
+
+
+def eol_of(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def raw_lines(text: str) -> list[str]:
+    return re.findall(r"[^\n]*\n|[^\n]+", text)   # 每行带着自己的换行符
+
+
+def bare(line: str) -> str:
+    return line.strip("\ufeff \t\r\n")
 
 
 # ================================================================ harness 注册表
@@ -145,6 +210,61 @@ class Harness:
 
     def handle(self, event: str, root: Path, payload: dict) -> int:
         raise NotImplementedError
+
+
+class ConfigError(Exception):
+    """用户的配置文件读不懂：说明原因，不改动它。"""
+
+
+def load_config(p: Path) -> dict:
+    raw = read_raw(p).lstrip("\ufeff")
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError as e:
+        raise ConfigError(f"{p.parent.name}/{p.name} 不是合法的 JSON（{e}），没有改动它；修好后再跑一次 install-hooks") from e
+    if not isinstance(data, dict):
+        raise ConfigError(f"{p.parent.name}/{p.name} 的顶层不是对象，没有改动它")
+    return data
+
+
+def save_config(p: Path, data: dict) -> None:
+    """内容没变就不写（不折腾用户的排版）；要写就沿用原来的 BOM 和换行符。"""
+    raw = read_raw(p)
+    if p.exists() and load_config(p) == data:
+        return
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    write_raw(p, ("\ufeff" if raw.startswith("\ufeff") else "") + text.replace("\n", eol_of(raw)))
+
+
+# hook 命令里"这是 agent-docs 自己装的"的特征（含 0.1 版的旧子命令）；用户自己写的 snapshot 之类的调用不算
+OUR_HOOK_RE = re.compile(r"agentdocs\.py[\"']?\s+(?:hook\s|hook-session-start\b|hook-stop\b|pre-commit\b)")
+
+
+def is_our_hook(h: dict) -> bool:
+    return bool(OUR_HOOK_RE.search(str(h.get("command") or "")))
+
+
+def foreign_groups(p: Path, hooks: dict, event: str) -> list[dict]:
+    """某个事件下去掉 agent-docs 条目之后的 matcher 组；别人的 hook 原样保留（Claude Code / Codex 共用这种结构）。"""
+    groups = hooks.get(event) or []
+    out = []
+    try:
+        for g in groups:
+            inner = g.get("hooks") or []
+            kept = [h for h in inner if not is_our_hook(h)]
+            if kept or not inner:
+                out.append(g if len(kept) == len(inner) else {**g, "hooks": kept})
+    except (AttributeError, TypeError) as e:
+        raise ConfigError(f"{p.parent.name}/{p.name} 里 hooks.{event} 的结构看不懂，没有改动它") from e
+    return out
+
+
+def hooks_table(p: Path, data: dict) -> dict:
+    if data.get("hooks") is None:
+        data["hooks"] = {}
+    if not isinstance(data["hooks"], dict):
+        raise ConfigError(f"{p.parent.name}/{p.name} 里 hooks 的结构看不懂，没有改动它")
+    return data["hooks"]
 
 
 HARNESSES: dict[str, Harness] = {}
@@ -177,9 +297,7 @@ def docs_tracked(root: Path) -> bool:
 
 def tracked_private(root: Path) -> list[str]:
     """track-docs on 时也绝不能进主仓库的文件，若已被跟踪就列出来。"""
-    pats = [l.strip("/") for l in TRACKED_IGNORE]
-    out = run(["git", "ls-files", "--", *pats], root).stdout.split()
-    return out
+    return git_paths(root, "ls-files", "-z", "--", *[l.strip("/") for l in TRACKED_IGNORE])
 
 
 def hook_command(prefix: str, harness: str, event: str) -> str:
@@ -216,11 +334,7 @@ def git_facts(root: Path) -> str:
             out.append(f"  - {'* ' if star else ''}{text}")
         elif not star:
             break
-    changed = []
-    for line in run(["git", "-c", "core.quotepath=off", "status", "--porcelain=v1", "-uall"], root).stdout.splitlines():
-        path = line[3:].split(" -> ")[-1].strip('"')
-        if not is_managed(path):
-            changed.append((line[:2].strip() or "?", path))
+    changed = [(code.strip(), path) for code, path in git_status(root) if not is_managed(path)]
     stale_files = [p for _, p in changed if since is not None and (root / p).exists()
                    and (root / p).stat().st_mtime > since]
     if changed:
@@ -245,7 +359,7 @@ def recent_decisions(root: Path) -> list[str]:
     p = root / DECISIONS_REL
     if not p.exists():
         return []
-    rows = [l for l in p.read_text(encoding="utf-8", errors="replace").splitlines()
+    rows = [l for l in lines_of(read_doc(p))
             if l.startswith("|") and not re.match(r"^\|[\s|:-]*$", l)]
     return rows[1:][-RECENT_DECISIONS:]   # 去掉表头
 
@@ -260,7 +374,7 @@ def state_context(root: Path, injected: bool = True) -> str | None:
     dec = recent_decisions(root)
     dec_block = (f"## 最近 {len(dec)} 条已定决策（全部见 {DECISIONS_REL}，按关键词查：`python {TOOL_REL} find 关键词`）\n\n"
                  + "\n".join(dec) + "\n\n") if dec else ""
-    return (head + state.read_text(encoding="utf-8").rstrip() + "\n\n" + dec_block
+    return (head + read_doc(state).rstrip() + "\n\n" + dec_block
             + (facts + "\n\n" if facts else "")
             + "细节文档按需读（`toc` / `find` 定位，`show` 只读那一节），但动手前和收尾时都要对照上面的「目标与总体规划」；"
               "规则入口在 AGENTS.md，收尾按 AGENTS.md 的收尾协议执行。")
@@ -272,7 +386,7 @@ def state_context(root: Path, injected: bool = True) -> str | None:
 # 让 agent 知道这一节在整体里的位置、旁边还有什么；全局规划则由开工注入的 STATE 常驻。
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 CODE_SYM_RE = re.compile(r"^(\s*)(?:export\s+)?(?:default\s+)?(?:pub(?:\(\w+\))?\s+)?(?:async\s+)?"
                          r"(?:def|class|function|func|fn|interface|struct|enum|trait|impl|type|module)\s+[\w$.<>]+")
 LONG_SECTION = 150   # 行；超过的节在 toc 里标出来，建议再拆小节
@@ -280,17 +394,31 @@ READ_GUARD_LINES = 300   # 行；Claude Code 整份 Read 超过这么长的受�
 SHOW_MAX = 400
 
 
+def fenced(lines: list[str]) -> list[bool]:
+    """每一行是不是代码块（含围栏行）。按 CommonMark：闭合围栏要用同一种字符、不短于开头、后面没有别的字；
+    ```x``` 这种写在一行里的是行内代码，不开代码块。"""
+    out, fence = [], ""
+    for line in lines:
+        m = FENCE_RE.match(line)
+        if not fence:
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                fence = m.group(1)
+            out.append(bool(fence))
+        else:
+            out.append(True)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not m.group(2).strip():
+                fence = ""
+    return out
+
+
 def outline(text: str, markdown: bool) -> list[tuple[int, int, int, str]]:
     """返回 [(层级, 起始行, 结束行, 标题)]，行号从 1 开始、含首尾。代码文件按顶层 / 缩进的定义近似分节。"""
-    lines = text.splitlines()
+    lines = lines_of(text)
     items: list[tuple[int, int, str]] = []
-    fenced = False
+    code = fenced(lines) if markdown else []
     for i, line in enumerate(lines, 1):
         if markdown:
-            if FENCE_RE.match(line):
-                fenced = not fenced
-                continue
-            m = None if fenced else HEADING_RE.match(line)
+            m = None if code[i - 1] else HEADING_RE.match(line)
             if m:
                 items.append((len(m.group(1)), i, m.group(2).strip()))
         else:
@@ -313,7 +441,7 @@ def _doc_text(root: Path, rel: str) -> tuple[Path, str] | None:
     p = p if p.is_absolute() else root / p
     if not p.is_file():
         return None
-    return p, p.read_text(encoding="utf-8", errors="replace")
+    return p, read_doc(p)
 
 
 def _rel(root: Path, p: Path) -> str:
@@ -325,7 +453,7 @@ def _rel(root: Path, p: Path) -> str:
 
 def doc_intro(text: str, secs: list[tuple[int, int, int, str]], limit: int = 3) -> list[str]:
     """文档导语：第一个二级（或更深）标题之前的非空行，去掉一级标题本身。"""
-    lines = text.splitlines()
+    lines = lines_of(text)
     stop = next((s for lvl, s, _, _ in secs if lvl >= 2), len(lines) + 1)
     head = lines[:stop - 1]
     if head and head[0].strip() == "---":   # YAML frontmatter：取 description，其余跳过
@@ -352,7 +480,7 @@ def toc_text(root: Path, rel: str, depth: int = 3) -> str | None:
     p, text = got
     md = p.suffix.lower() in (".md", ".markdown")
     secs = outline(text, md)
-    out = [f"{_rel(root, p)}（{len(text.splitlines())} 行）"]
+    out = [f"{_rel(root, p)}（{len(lines_of(text))} 行）"]
     out += [f"  {l}" for l in doc_intro(text, secs)]
     for k, (lvl, s, e, title) in enumerate(secs):
         if lvl <= depth:
@@ -369,9 +497,9 @@ def toc(root: Path, rel: str | None, depth: int) -> int:
     if not rel:
         # 不带路径：只列文档地图（路径、行数、导语第一句），不展开章节，大项目里也很短
         for f in iter_md(root):
-            text = f.read_text(encoding="utf-8", errors="replace")
+            text = read_doc(f)
             intro = doc_intro(text, outline(text, True), 1)
-            print(f"{_rel(root, f)}（{len(text.splitlines())} 行）" + (f"  {intro[0][:80]}" if intro else ""))
+            print(f"{_rel(root, f)}（{len(lines_of(text))} 行）" + (f"  {intro[0][:80]}" if intro else ""))
         print(f"\n看某份的章节和行号：python {TOOL_REL} toc 路径")
         return 0
     t = toc_text(root, rel, depth)
@@ -401,7 +529,7 @@ def big_doc_read_hint(root: Path, file_path: str, who: str = "claude") -> tuple[
         return None
     if not is_managed(rel) or p.suffix.lower() != ".md" or not p.is_file():
         return None
-    n = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+    n = len(lines_of(read_doc(p)))
     if n <= READ_GUARD_LINES:
         return None
     return rel, (f"agent-docs：{rel} 有 {n} 行，这次先不整份读，下面是章节目录。正确性优先于省 token：\n"
@@ -413,12 +541,15 @@ def big_doc_read_hint(root: Path, file_path: str, who: str = "claude") -> tuple[
                  + (toc_text(root, rel, 3) or ""))
 
 
+def _numbered_sections(secs, num: str) -> list[int]:
+    pat = re.compile(rf"^(?:§\s*)?{re.escape(num)}(?:\.|\s|、|$)(?!\d)")
+    return [i for i, x in enumerate(secs) if pat.match(x[3])]
+
+
 def _match_sections(secs, sel: str) -> list[int]:
     s = sel.strip().lstrip("§").strip()
     if re.fullmatch(r"\d+(\.\d+)*\.?", s):
-        num = s.rstrip(".")
-        pat = re.compile(rf"^(?:§\s*)?{re.escape(num)}(?:\.|\s|、|$)(?!\d)")
-        hits = [i for i, x in enumerate(secs) if pat.match(x[3])]
+        hits = _numbered_sections(secs, s.rstrip("."))
         if hits:
             return hits
     low = s.lower()
@@ -431,7 +562,7 @@ def show(root: Path, rel: str, sel: str | None) -> int:
         print(f"找不到文件：{rel}")
         return 1
     p, text = got
-    lines = text.splitlines()
+    lines = lines_of(text)
     secs = outline(text, p.suffix.lower() in (".md", ".markdown"))
     name = _rel(root, p)
     if not sel:
@@ -440,9 +571,13 @@ def show(root: Path, rel: str, sel: str | None) -> int:
         else:
             print(f"{name} 有 {len(lines)} 行，不整份打印；先选一节：")
             return toc(root, rel, 3)
-    elif (m := re.fullmatch(r"L?(\d+)(?:-(\d+))?", sel.strip())):
-        start = max(1, int(m.group(1)))
-        end = min(len(lines), int(m.group(2) or start + 80))
+    elif (m := re.fullmatch(r"(L?)(\d+)(?:-(\d+))?", sel.strip())) and (
+            m.group(1) or m.group(3) or not _numbered_sections(secs, m.group(2))):   # 光一个数字先当节号，没这一节才当行号
+        start = max(1, int(m.group(2)))
+        end = min(len(lines), int(m.group(3) or start + 80))
+        if start > end:
+            print(f"{name} 只有 {len(lines)} 行，没有 {sel.strip()}")
+            return 1
         idx = max((i for i, x in enumerate(secs) if x[1] <= start), default=None, key=lambda i: secs[i][1])
         crumb = breadcrumb(secs, idx) if idx is not None else []
     else:
@@ -480,6 +615,9 @@ def find(root: Path, query: str, rel: str | None) -> int:
     """在文档里搜关键词（不分大小写），按所在章节归组：告诉你去读哪一节，而不是整份读。"""
     if rel:
         base = Path(rel) if Path(rel).is_absolute() else root / rel
+        if not base.exists():
+            print(f"找不到路径：{rel}")
+            return 1
         files = sorted(base.rglob("*.md")) if base.is_dir() else [base]
     else:
         files = iter_md(root)
@@ -487,8 +625,8 @@ def find(root: Path, query: str, rel: str | None) -> int:
     for f in files:
         if not f.is_file():
             continue
-        text = f.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
+        text = read_doc(f)
+        lines = lines_of(text)
         hits = [i for i, l in enumerate(lines, 1) if q in l.lower()]
         if not hits:
             continue
@@ -546,10 +684,9 @@ def code_fingerprint(root: Path) -> str | None:
         return None
     # 不跑 git diff（大仓库慢）：HEAD + 状态列表 + 每个脏文件的 mtime，足以发现"本会话动过代码"
     head = run(["git", "rev-parse", "HEAD"], root).stdout.strip()
-    status = run(["git", "-c", "core.quotepath=off", "status", "--porcelain=v1", "-uall"], root).stdout
-    paths = [l[3:].split(" -> ")[-1].strip('"') for l in status.splitlines()]
-    mtimes = [f"{p}:{(root / p).stat().st_mtime_ns}" for p in paths if (root / p).is_file()]
-    return _digest(head, status, *mtimes)
+    status = git_status(root)
+    mtimes = [f"{p}:{(root / p).stat().st_mtime_ns}" for _, p in status if (root / p).is_file()]
+    return _digest(head, repr(status), *mtimes)
 
 
 def docs_fingerprint(root: Path) -> str:
@@ -619,7 +756,7 @@ def pre_read_reason(root: Path, sid: str, file_path: str, who: str = "claude") -
 
 
 def rejected_staged(root: Path) -> list[str]:
-    staged = run(["git", "diff", "--cached", "--name-only", "--diff-filter=d"], root).stdout.splitlines()
+    staged = git_paths(root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z")
     if docs_tracked(root):
         private = [l.strip("/") for l in TRACKED_IGNORE]
         return [s for s in staged if any(s == p or s.startswith(p + "/") for p in private)]
@@ -642,15 +779,10 @@ class ClaudeCode(Harness):
 
     def install(self, root: Path) -> str:
         sp = root / ".claude" / "settings.json"
-        settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
-        hooks = settings.setdefault("hooks", {})
+        settings = load_config(sp)
+        hooks = hooks_table(sp, settings)
         for event, (sub, msg, matcher) in self.EVENTS.items():
-            # 先去掉旧的 agent-docs 条目（升级时命令可能变了），别人的 hook 原样保留
-            groups = []
-            for g in hooks.get(event, []):
-                kept = [h for h in g.get("hooks", []) if TOOL_REL not in h.get("command", "")]
-                if kept:
-                    groups.append({**g, "hooks": kept})
+            groups = foreign_groups(sp, hooks, event)   # 先去掉旧的 agent-docs 条目（升级时命令可能变了）
             # 不指定 shell：Windows 上 Claude Code 找不到 Git Bash 时，"shell": "bash" 的 hook 会直接失败
             # （独立 CLI 常见）。${CLAUDE_PROJECT_DIR} 由 Claude Code 自己替换，bash / PowerShell 下都能用。
             h = {"type": "command",
@@ -659,7 +791,7 @@ class ClaudeCode(Harness):
                 h["statusMessage"] = msg
             groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [h]})
             hooks[event] = groups
-        write_text(sp, json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+        save_config(sp, settings)
         return ".claude/settings.json（SessionStart、PreToolUse:Read、Stop）"
 
     def handle(self, event: str, root: Path, payload: dict) -> int:
@@ -748,23 +880,19 @@ class Codex(Harness):
 
     def install(self, root: Path) -> str:
         hp = root / ".codex" / "hooks.json"
-        data = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
-        hooks = data.setdefault("hooks", {})
+        data = load_config(hp)
+        hooks = hooks_table(hp, data)
         # 命令写项目根的绝对路径：hook 的工作目录是会话 cwd（可能是子目录），且各家 shell 都认带引号的绝对路径。
         # Codex 按命令的哈希记"已信任"，所以命令要稳定；我们的条目追加在最后，不挪动用户已信任的条目的位置。
         prefix = root.resolve().as_posix() + "/"
         positions = {}
         for event, (sub, matcher, extra) in self.EVENTS.items():
-            groups = []
-            for g in hooks.get(event, []):
-                kept = [h for h in g.get("hooks", []) if TOOL_REL not in h.get("command", "")]
-                if kept:
-                    groups.append({**g, "hooks": kept})
+            groups = foreign_groups(hp, hooks, event)
             h = {"type": "command", "command": hook_command(prefix, self.name, sub), "timeout": 60, **extra}
             groups.append({**({"matcher": matcher} if matcher else {}), "hooks": [h]})
             positions[event] = len(groups) - 1
             hooks[event] = groups
-        write_text(hp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        save_config(hp, data)
         return ".codex/hooks.json（SessionStart、PreToolUse:Bash、Stop）" + self._trust_note(root, hp, positions)
 
     def _trust_note(self, root: Path, hp: Path, positions: dict) -> str:
@@ -829,7 +957,7 @@ class Antigravity(Harness):
 
     def install(self, root: Path) -> str:
         hp = root / ".agents" / "hooks.json"
-        hooks = json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else {}
+        hooks = load_config(hp)
         # Antigravity 的 hooks.json 顶层按 hook 名分块；只覆写 agent-docs 这一块，保留用户的其他 hook。
         # 执行时的工作目录是 hooks.json 所在目录（.agents/），因此相对路径从 ../ 回到项目根。
         # 生命周期事件直接列 handler；PreToolUse 要包一层 matcher。
@@ -838,7 +966,7 @@ class Antigravity(Harness):
             h = {"type": "command", "command": hook_command("../", self.name, sub), "timeout": 60}
             block[event] = [{"matcher": matcher, "hooks": [h]}] if matcher else [h]
         hooks[self.HOOK_NAME] = block
-        write_text(hp, json.dumps(hooks, ensure_ascii=False, indent=2) + "\n")
+        save_config(hp, hooks)
         return ".agents/hooks.json（SessionStart、PreToolUse:read_file、Stop）"
 
     @staticmethod
@@ -944,28 +1072,40 @@ class GitPreCommit(Harness):
                 print("agent-docs：这些本地私有文件不进主仓库（track-docs on 也一样），以下文件被拒绝提交：")
                 for b in bad:
                     print("  - " + b)
-                print("处理：git restore --staged -- " + " ".join(bad))
+                print("处理：git restore --staged -- " + quote_paths(bad))
                 return 1
             print("agent-docs：受管文档不进主仓库，以下文件被拒绝提交：")
             for b in bad:
                 print("  - " + b)
-            print(f"处理：git restore --staged -- {' '.join(managed())}（文档版本由 .agentdocs.git 管）")
+            print(f"处理：git restore --staged -- {quote_paths(managed_roots(bad))}（文档版本由 .agentdocs.git 管）")
             return 1
         guard(root, "auto: 主仓库提交时快照")  # 文档有问题不拦主仓库的提交，只是不快照
         return 0
 
 
-def install_hooks(root: Path, only: list[str] | None = None) -> None:
+def install_hooks(root: Path, only: list[str] | None = None) -> bool:
+    """返回是否全部装上；某个工具的配置读不懂只跳过它，不影响其他的。"""
+    ok = True
     for name, h in HARNESSES.items():
         if only is not None and name not in only:
             continue
         if only is None and not h.detect(root):
             print(f"[{name}] 未检测到，跳过")
             continue
-        print(f"[{name}] {h.install(root)}")
+        try:
+            print(f"[{name}] {h.install(root)}")
+        except ConfigError as e:
+            ok = False
+            print(f"[{name}] {e}")
+    return ok
 
 
 # ================================================================ check
+
+def _skipped(rel: Path) -> bool:
+    """依赖、虚拟环境、.obsidian 之类的点目录：不是我们的文档，不查。"""
+    return any(part in SKIP_DIRS or part.startswith(".") for part in rel.parts)
+
 
 def iter_md(root: Path) -> list[Path]:
     found: set[Path] = set()
@@ -975,14 +1115,30 @@ def iter_md(root: Path) -> list[Path]:
             found.add(target)
         elif target.is_dir():
             for p in target.rglob("*.md"):
-                if not any(part in SKIP_DIRS for part in p.relative_to(target).parts):
+                if not _skipped(p.relative_to(target)):
                     found.add(p)
     return sorted(found)
 
 
-def strip_code(text: str) -> str:
-    text = re.sub(r"```.*?```", "", text, flags=re.S)
-    return re.sub(r"`[^`\n]*`", "", text)
+def local_links(text: str) -> list[tuple[str, str]]:
+    """正文（去掉代码块和行内代码）里指向本地文件的链接：[(原文, 去掉 #锚点的路径)]。"""
+    lines = lines_of(text)
+    body = "\n".join(l for l, code in zip(lines, fenced(lines)) if not code)
+    out = []
+    for angled, plain in LINK_RE.findall(re.sub(r"`[^`\n]*`", "", body)):
+        target = angled or plain
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]+:", target):   # http: / mailto: …；单个字母是 Windows 盘符
+            continue
+        path = target.split("#", 1)[0]
+        if path:
+            out.append((target, path))
+    return out
+
+
+def link_file(base: Path, path: str) -> Path:
+    """链接指向哪个文件：先按字面找，找不到再按 URL 解码（空格和中文常写成 %20、%E4…）。"""
+    p = base / path
+    return p if p.exists() else base / unquote(path)
 
 
 def _is_sub_index(p: Path) -> bool:
@@ -1000,13 +1156,8 @@ def _collect_registered(area: Path, index: Path) -> set[Path]:
         if cur in visited or not cur.is_file():
             continue
         visited.add(cur)
-        for target in LINK_RE.findall(strip_code(cur.read_text(encoding="utf-8"))):
-            if re.match(r"^[a-z]+:", target) or target.startswith("#"):
-                continue
-            path_str = target.split("#", 1)[0]
-            if not path_str:
-                continue
-            resolved = (cur.parent / path_str).resolve()
+        for _, path in local_links(read_doc(cur)):
+            resolved = link_file(cur.parent, path).resolve()
             if resolved == area_resolved or area_resolved in resolved.parents:
                 registered.add(resolved)
                 if resolved.is_file() and resolved.suffix == ".md" and _is_sub_index(resolved) and resolved not in visited:
@@ -1017,30 +1168,35 @@ def _collect_registered(area: Path, index: Path) -> set[Path]:
 def check(root: Path) -> list[str]:
     errors: list[str] = []
     for f in iter_md(root):
-        for target in LINK_RE.findall(strip_code(f.read_text(encoding="utf-8"))):
-            if re.match(r"^[a-z]+:", target) or target.startswith("#"):
-                continue
-            path = target.split("#", 1)[0]
-            if path and not (f.parent / path).exists():
-                errors.append(f"死链：{f.relative_to(root).as_posix()} → {target}")
+        rel = f.relative_to(root).as_posix()
+        try:
+            f.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"编码不是 UTF-8：{rel}（另存为 UTF-8）")
+            continue
+        for target, path in local_links(read_doc(f)):
+            if not link_file(f.parent, path).exists():
+                errors.append(f"死链：{rel} → {target}")
 
     agents_path = root / "AGENTS.md"
-    agents = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
+    agents = read_doc(agents_path) if agents_path.exists() else ""
+    agents += unquote(agents)   # 路由表里的目录名可能写成 %E4…
     docs = root / "docs"
-    for area in sorted(p for p in docs.iterdir() if p.is_dir()) if docs.exists() else []:
+    for area in sorted(p for p in docs.iterdir() if p.is_dir() and not _skipped(Path(p.name))) if docs.is_dir() else []:
         index = area / "INDEX.md"
         if not index.exists():
             errors.append(f"缺 INDEX：docs/{area.name}/INDEX.md")
             continue
         if f"docs/{area.name}/" not in agents:
             errors.append(f"AGENTS.md 路由表未提到 docs/{area.name}/")
-        index_text = index.read_text(encoding="utf-8")
         registered = _collect_registered(area, index)
         for md in sorted(area.rglob("*.md")):
+            if _skipped(md.relative_to(area)):
+                continue
             if md != index and md.resolve() not in registered:
                 rel = md.relative_to(area).as_posix()
                 errors.append(f"未登记：docs/{area.name}/{rel} 不在 docs/{area.name}/INDEX.md")
-        n = len(index_text.splitlines())
+        n = len(lines_of(read_doc(index)))
         if n > INDEX_LIMIT:
             errors.append(f"超长：docs/{area.name}/INDEX.md {n} 行 > {INDEX_LIMIT}")
 
@@ -1048,20 +1204,20 @@ def check(root: Path) -> list[str]:
         p = root / rel
         if not p.exists():
             errors.append(f"缺文件：{rel}")
-        elif (n := len(p.read_text(encoding="utf-8").splitlines())) > limit:
+        elif (n := len(lines_of(read_doc(p)))) > limit:
             errors.append(f"超长：{rel} {n} 行 > {limit}")
 
     if (root / ".git").exists() and docs_tracked(root):
         private = tracked_private(root)
         if private:
             errors.append("主仓库跟踪了本地私有文件（track-docs on 也不能提交）：" + ", ".join(private[:5])
-                          + f" → 在主仓库执行 git rm -r --cached -- {' '.join(private[:5])}")
+                          + f" → 在主仓库执行 git rm -r --cached -- {quote_paths(private[:5])}")
     elif (root / ".git").exists():
-        tracked = run(["git", "ls-files", "--", *managed()], root).stdout.split()
+        tracked = git_paths(root, "ls-files", "-z", "--", *managed())
         if tracked:
             errors.append("主仓库仍跟踪受管文档（文档不进主 git）：" + ", ".join(tracked[:5])
                           + ("…" if len(tracked) > 5 else "")
-                          + f" → 在主仓库执行 git rm -r --cached -- {' '.join(managed())}")
+                          + f" → 在主仓库执行 git rm -r --cached -- {quote_paths(managed_roots(tracked))}")
     return errors
 
 
@@ -1080,7 +1236,7 @@ def ensure_docrepo(root: Path) -> None:
 def commit(root: Path, msg: str) -> str:
     """把受管路径提交到文档仓库；返回 commit 摘要，无变化返回空串。"""
     ensure_docrepo(root)
-    tracked = set(dgit(root, "ls-files").stdout.splitlines())
+    tracked = dgit(root, "ls-files", "-z").stdout.split("\0")
     paths = [p for p in managed() if (root / p).exists() or any(t == p or t.startswith(p + "/") for t in tracked)]
     if not paths:
         return ""
@@ -1147,40 +1303,43 @@ def render(text: str, **kw: str) -> str:
 
 
 def ensure_gitignore(root: Path) -> None:
+    """让 .gitignore 和当前模式一致。只动 agent-docs 自己的行，其余内容、顺序、换行符都不变；幂等。"""
     gi = root / ".gitignore"
-    text = gi.read_text(encoding="utf-8") if gi.exists() else ""
+    text = read_raw(gi)
+    nl = eol_of(text)
     tracked = docs_tracked(root)
-    wanted = TRACKED_IGNORE if tracked else ignore_lines()
-    missing = [l for l in wanted if l not in text.splitlines()]
-    if missing:
-        header = TRACKED_IGNORE_HEADER if tracked else UNTRACKED_IGNORE_HEADER
-        block = ("\n" if text and not text.endswith("\n") else "") + \
-                "\n" + header + "\n" + "\n".join(missing) + "\n"
-        write_text(gi, text + block)
-        print(".gitignore：加入 " + " ".join(missing))
-
-
-def strip_doc_ignores(root: Path) -> list[str]:
-    """track-docs on：从 .gitignore 去掉 agent-docs 加的文档忽略行（TRACKED_IGNORE 里的保留）。"""
-    gi = root / ".gitignore"
-    if not gi.exists():
-        return []
-    drop = {l for l in ignore_lines() if l not in TRACKED_IGNORE} | {UNTRACKED_IGNORE_HEADER}
-    lines = gi.read_text(encoding="utf-8").splitlines()
-    kept = [l for l in lines if l.strip() not in drop]
-    removed = [l for l in lines if l.strip() in drop and not l.startswith("#")]
+    header, wanted = (TRACKED_IGNORE_HEADER, TRACKED_IGNORE) if tracked else (UNTRACKED_IGNORE_HEADER, ignore_lines())
+    other_header = UNTRACKED_IGNORE_HEADER if tracked else TRACKED_IGNORE_HEADER
+    known = set(ignore_lines()) | set(TRACKED_IGNORE)
+    drop = known - set(TRACKED_IGNORE) if tracked else set()   # track-docs on：这些行写在哪都要去掉，否则文档提交不进去
+    lines = raw_lines(text)
+    before = [bare(l) for l in lines]
+    if not (set(wanted) - set(before)) and other_header not in before and not (drop & set(before)):
+        return
+    # 拆掉原来的块（标题 + 紧跟着的已知行），在原位置写回新的；没有旧块就追加到末尾
+    kept: list[str] = []
+    slot, in_block = None, False
+    for line, b in zip(lines, before):
+        in_block = b in (header, other_header) or (in_block and b in known)
+        if in_block:
+            slot = len(kept) if slot is None else slot
+        elif b not in drop:
+            kept.append(line)
+    have = {bare(l) for l in kept}
+    block = [l + nl for l in [header] + [w for w in wanted if w not in have]]
+    if slot is None:
+        slot = len(kept)
+        block = [nl] + block if kept else block
+    if slot and not kept[slot - 1].endswith("\n"):
+        kept[slot - 1] += nl
+    write_raw(gi, "".join(kept[:slot] + block + kept[slot:]))
+    after = {bare(l) for l in kept + block}
+    added = [w for w in wanted if w not in before]
+    removed = [l for l in dict.fromkeys(before) if l in known and l not in after]
+    if added:
+        print(".gitignore：加入 " + " ".join(added))
     if removed:
-        out = re.sub(r"\n{3,}", "\n\n", "\n".join(kept).strip("\n") + "\n")
-        write_text(gi, out if out.strip() else "")
-    return removed
-
-
-def strip_tracked_header(root: Path) -> None:
-    gi = root / ".gitignore"
-    if gi.exists():
-        lines = gi.read_text(encoding="utf-8").splitlines()
-        if TRACKED_IGNORE_HEADER in lines:
-            write_text(gi, "\n".join(l for l in lines if l != TRACKED_IGNORE_HEADER).rstrip("\n") + "\n")
+        print(".gitignore：去掉 " + " ".join(removed))
 
 
 def swap_rule(root: Path, old_prefix: str, new_line: str) -> bool:
@@ -1188,13 +1347,16 @@ def swap_rule(root: Path, old_prefix: str, new_line: str) -> bool:
     p = root / "AGENTS.md"
     if not p.exists():
         return False
-    lines = p.read_text(encoding="utf-8").splitlines()
-    hit = [i for i, l in enumerate(lines) if l.startswith(old_prefix)]
+    lines = raw_lines(read_raw(p))
+    hit = [i for i, l in enumerate(lines) if bare(l).startswith(old_prefix)]
     if not hit:
         return False
     for i in hit:
-        lines[i] = new_line
-    write_text(p, "\n".join(lines) + "\n")
+        old = bare(lines[i])
+        if old not in (RULE_UNTRACKED, RULE_TRACKED):   # 用户在这行里加过话：打印出来，别悄悄丢掉
+            print("AGENTS.md：原来那行被改写过，已整行换掉，原文是：\n  " + old)
+        lines[i] = lines[i].replace(old, new_line)
+    write_raw(p, "".join(lines))
     return True
 
 
@@ -1209,14 +1371,10 @@ def track_docs(root: Path, mode: str) -> int:
                    "转公开前：先运行 python .agents/agentdocs/agentdocs.py track-docs off，\n"
                    "再把 AGENTS.md、CLAUDE.md、GEMINI.md、docs/、.agents/、.claude/ 从主仓库全部历史里清掉，\n"
                    "并审查密钥、个人信息、大文件和第三方内容，经用户确认后才能公开。\n")
-        removed = strip_doc_ignores(root)
         ensure_gitignore(root)
-        if removed:
-            print(".gitignore：去掉 " + " ".join(removed))
         if swap_rule(root, RULE_UNTRACKED_PREFIX, RULE_TRACKED):
             print("AGENTS.md：规则改为「文档随私有仓库提交，转公开前必须先审查」")
-        elif not any(l.startswith(RULE_TRACKED_PREFIX) for l in
-                     ((root / "AGENTS.md").read_text(encoding="utf-8").splitlines() if (root / "AGENTS.md").exists() else [])):
+        elif not any(bare(l).startswith(RULE_TRACKED_PREFIX) for l in raw_lines(read_raw(root / "AGENTS.md"))):
             print("AGENTS.md：没找到「文档不进主 git 仓库」那一行，请手动在 §3 加上：\n  " + RULE_TRACKED)
         print("已开启 track-docs：文档可以随主仓库提交。这个仓库只能是私有的；转公开前先 track-docs off 并清理历史")
         return 0
@@ -1224,7 +1382,6 @@ def track_docs(root: Path, mode: str) -> int:
     mark = root / TRACK_MARK_REL
     if mark.exists():
         mark.unlink()
-    strip_tracked_header(root)
     ensure_gitignore(root)
     untrack_managed(root)
     if swap_rule(root, RULE_TRACKED_PREFIX, RULE_UNTRACKED):
@@ -1239,7 +1396,7 @@ def copy_tool(root: Path) -> None:
     tool = root / TOOL_REL
     old = None
     if tool.exists():
-        m = re.search(r'^VERSION = "([^"]+)"', tool.read_text(encoding="utf-8"), re.M)
+        m = re.search(r'^VERSION = "([^"]+)"', read_doc(tool), re.M)
         old = m.group(1) if m else "0.1（无版本号）"
         if tool.read_bytes() == HERE.read_bytes():
             print(f"工具副本：已是最新（{VERSION}）")
@@ -1302,7 +1459,7 @@ def is_our_skill(d: Path) -> bool:
     sk = d / "SKILL.md"
     if not sk.exists():
         return d.is_dir() and not any(d.iterdir())
-    head = sk.read_text(encoding="utf-8", errors="replace")[:500]
+    head = read_doc(sk)[:500]
     return re.search(rf"^name:\s*{re.escape(SKILL_NAME)}\s*$", head, re.M) is not None
 
 
@@ -1323,7 +1480,7 @@ def copy_skill(skills_dir: Path) -> str:
     if target.exists():
         installed = target / "scripts" / "agentdocs.py"
         if installed.exists():
-            m = re.search(r'^VERSION = "([^"]+)"', installed.read_text(encoding="utf-8"), re.M)
+            m = re.search(r'^VERSION = "([^"]+)"', read_doc(installed), re.M)
             if m and parse_version(m.group(1)) > parse_version(VERSION):
                 return f"{dst}：已装的是更新的 {m.group(1)}，未覆盖"
         shutil.rmtree(target)
@@ -1426,8 +1583,7 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             print("不认识的 harness：" + ", ".join(unknown) + "；可选：" + ", ".join(HARNESSES))
             return 2
-        install_hooks(root, only)
-        return 0
+        return 0 if install_hooks(root, only) else 1
     if a.cmd == "harnesses":
         for name, h in HARNESSES.items():
             print(f"{name:12} {h.summary}")
