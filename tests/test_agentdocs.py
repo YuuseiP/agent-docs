@@ -794,6 +794,102 @@ class PathsAndEncodings(ProjectCase):
         self.assertIn("找不到路径", r.stdout)
 
 
+class PreCommit(ProjectCase):
+    """git pre-commit 只该拦文档：不能覆盖用户的脚本，也不能让人提交不了。"""
+    DIRNAME = "我的 项目"
+
+    def setUp(self):
+        super().setUp()
+        self.pc = self.root / ".git" / "hooks" / "pre-commit"
+
+    def test_users_script_with_our_line_is_not_overwritten(self):
+        """0.5 及以前：照提示把那一行加进自己的 pre-commit 后，下次 sync 会把整个文件换掉。"""
+        line = "python .agents/agentdocs/agentdocs.py hook git pre-commit || exit 1"
+        mine = f"#!/bin/sh\necho lint-ran\n{line}\n"
+        self.pc.write_text("#!/bin/sh\necho lint-ran\n", encoding="utf-8", newline="\n")
+        self.assertIn(line, self.sync().stdout)           # 提示里给出的就是这一行
+        self.pc.write_text(mine, encoding="utf-8", newline="\n")
+        self.assertIn("没有改动", self.sync().stdout)
+        self.assertEqual(self.pc.read_text(encoding="utf-8"), mine)
+        if shutil.which("python"):
+            sh(["git", "add", "-f", "AGENTS.md"], self.root)
+            r = sh(["git", "commit", "-qm", "x"], self.root, check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("lint-ran", r.stdout + r.stderr)
+
+    def test_old_generated_script_is_upgraded(self):
+        for cmd in ("hook git pre-commit", "pre-commit"):
+            self.pc.write_text("#!/bin/sh\n# agent-docs\nexec python \"$(git rev-parse --show-toplevel)/.agents/agentdocs/agentdocs.py\" "
+                               + cmd + "\n", encoding="utf-8", newline="\n")
+            self.sync()
+            self.assertIn("--git-common-dir", self.pc.read_text(encoding="utf-8"))
+
+    def test_custom_hooks_path_is_left_alone(self):
+        self.pc.unlink()
+        sh(["git", "config", "core.hooksPath", "my-hooks"], self.root)
+        self.assertIn("core.hooksPath", self.sync().stdout)
+        self.assertFalse(self.pc.exists())
+        self.assertFalse((self.root / "my-hooks").exists())
+
+    def test_commit_in_linked_worktree(self):
+        """git worktree 里没有工具副本：以前每次提交都报 can't open file 并被拦下。"""
+        sh(["git", "commit", "-qam", "ignore", "--allow-empty"], self.root)
+        wt = self.tmp / "工作 树"
+        sh(["git", "worktree", "add", "-q", str(wt), "-b", "wt"], self.root)
+        (wt / "app.py").write_text("print(2)\n", encoding="utf-8")
+        sh(["git", "commit", "-qam", "code"], wt)
+        self.assertFalse((wt / ".agentdocs.git").exists())
+        (wt / "docs").mkdir()
+        (wt / "docs" / "说明.md").write_text("# x\n", encoding="utf-8")
+        sh(["git", "add", "-f", "docs"], wt)
+        r = sh(["git", "commit", "-qm", "docs"], wt, check=False)       # 文档照样拦
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("docs/说明.md", r.stdout + r.stderr)
+
+    def test_commit_after_tool_is_deleted(self):
+        rmtree(self.root / ".agents")
+        (self.root / "app.py").write_text("print(2)\n", encoding="utf-8")
+        sh(["git", "commit", "-qam", "code"], self.root)
+
+    def fake_path(self, *names):
+        """只有指定名字的 Python 的 PATH（外加 git）。"""
+        d = self.tmp / "bin"
+        d.mkdir()
+        for name in names:
+            if sys.platform == "win32":
+                (d / f"{name}.bat").write_text(f'@"{sys.executable}" %*\r\n', encoding="utf-8")
+            sh_file = d / name
+            sh_file.write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n', encoding="utf-8", newline="\n")
+            sh_file.chmod(0o755)
+        if sys.platform == "win32":
+            return os.pathsep.join([str(d), str(Path(shutil.which("git")).parent)])
+        for tool in ("git", "sh", "dirname"):
+            os.symlink(shutil.which(tool), d / tool)
+        return str(d)
+
+    def test_only_python3_on_path(self):
+        """macOS 和不少 Linux 没有 python 这个命令，只有 python3。"""
+        env = {**ENV, "PATH": self.fake_path("python3")}
+        r = subprocess.run([sys.executable, str(self.copy), "install-hooks"], cwd=self.root, env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertTrue(settings["hooks"]["Stop"][0]["hooks"][0]["command"].startswith('python3 "'))
+        if sys.platform != "win32":      # Git for Windows 会把自己的目录塞进 PATH，挡不住真的 python
+            for name, blocked in (("app.py", False), ("AGENTS.md", True)):
+                with open(self.root / name, "a", encoding="utf-8") as f:
+                    f.write("# x\n")
+                subprocess.run(["git", "add", "-f", name], cwd=self.root, env=env, check=True)
+                r = subprocess.run(["git", "commit", "-qm", "x"], cwd=self.root, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode != 0, blocked, r.stdout + r.stderr)
+
+    def test_python_command_is_stable_when_python_exists(self):
+        env = {**ENV, "PATH": self.fake_path("python", "python3")}
+        subprocess.run([sys.executable, str(self.copy), "install-hooks"], cwd=self.root, env=env, check=True, capture_output=True)
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertTrue(settings["hooks"]["Stop"][0]["hooks"][0]["command"].startswith('python "'))
+
+
 class DocRepo(ProjectCase):
     """.agentdocs.git 损坏、被占用、受用户 git 配置影响时：说清楚、不丢东西、不连累主仓库。"""
     DIRNAME = "我的 项目"
@@ -1036,6 +1132,34 @@ class Skill(unittest.TestCase):
         self.assertTrue((lib / "scripts" / "agentdocs.py").exists())
         version = re.search(r'^VERSION = "([^"]+)"', TOOL.read_text(encoding="utf-8"), re.M).group(1)
         self.assertEqual(self.run_tool(lib / "scripts" / "agentdocs.py", "version").stdout.strip(), version)
+
+    def test_failed_install_keeps_the_old_skill(self):
+        """旧目录换不下来时，原来那份要完好，也不留半成品。"""
+        skills = self.tmp / "技能 目录"
+        self.run_tool(TOOL, "install-skill", "--dir", str(skills))
+        d = skills / "agent-docs-init"
+        (d / "scripts" / "agentdocs.py").write_text('VERSION = "0.1.0"\n', encoding="utf-8")
+        before = sorted(p.relative_to(d) for p in d.rglob("*"))
+        # 有进程的工作目录在里面时，Windows 不让改名；别的系统用只读父目录
+        if sys.platform == "win32":
+            hold = subprocess.Popen([sys.executable, "-c", "input()"], cwd=d, stdin=subprocess.PIPE)
+        else:
+            if os.geteuid() == 0:
+                self.skipTest("root 不受目录权限限制")
+            skills.chmod(0o500)
+        try:
+            r = self.run_tool(TOOL, "install-skill", "--dir", str(skills), check=False)
+        finally:
+            if sys.platform == "win32":
+                hold.communicate(b"\n")
+            else:
+                skills.chmod(0o700)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("没装成", r.stdout)
+        self.assertEqual(sorted(p.relative_to(d) for p in d.rglob("*")), before)
+        self.assertEqual([p.name for p in skills.iterdir()], ["agent-docs-init"])
+        self.run_tool(TOOL, "install-skill", "--dir", str(skills))
+        self.assertNotIn("0.1.0", (d / "scripts" / "agentdocs.py").read_text(encoding="utf-8")[:200])
 
 
 if __name__ == "__main__":

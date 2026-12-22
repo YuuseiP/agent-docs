@@ -309,8 +309,29 @@ def tracked_private(root: Path) -> list[str]:
     return git_paths(root, "ls-files", "-z", "--", *[l.strip("/") for l in TRACKED_IGNORE])
 
 
+MIN_PYTHON = "import sys; sys.exit(sys.version_info < (3, 9))"   # 当 python -c 的参数：版本够就退出 0
+_python_name = ""
+
+
+def python_name() -> str:
+    """写进 hook 命令的解释器名。优先 python：各台机器写出来一样（Codex 按命令的哈希记信任）；
+    macOS 和不少 Linux 只有 python3，Windows 上的 python3 又常是应用商店的占位程序，所以要真跑一下。"""
+    global _python_name
+    if not _python_name:
+        _python_name = "python"
+        for name in ("python", "python3", "py"):
+            exe = shutil.which(name)
+            try:
+                if exe and run([exe, "-c", MIN_PYTHON], Path.cwd()).returncode == 0:
+                    _python_name = name
+                    break
+            except OSError:
+                pass
+    return _python_name
+
+
 def hook_command(prefix: str, harness: str, event: str) -> str:
-    return f'python "{prefix}{TOOL_REL}" hook {harness} {event}'
+    return f'{python_name()} "{prefix}{TOOL_REL}" hook {harness} {event}'
 
 
 # ---------------------------------------------------------------- 核心动作（与 harness 无关）
@@ -1067,18 +1088,53 @@ class GitPreCommit(Harness):
     def detect(self, root: Path) -> bool:
         return (root / ".git").exists()
 
-    def install(self, root: Path) -> str:
+    # git worktree 里没有文档和工具（它们不进主仓库），用主工作区那份；哪都找不到就放行，不能让人提交不了
+    SCRIPT = f"""#!/bin/sh
+# agent-docs：受管文档不进主仓库；顺便给文档做快照
+top=$(git rev-parse --show-toplevel)
+tool="$top/{TOOL_REL}"
+[ -f "$tool" ] || tool="$(dirname "$(git rev-parse --git-common-dir)")/{TOOL_REL}"
+[ -f "$tool" ] || exit 0
+for py in python python3 py; do
+  "$py" -c '{MIN_PYTHON}' >/dev/null 2>&1 && exec "$py" "$tool" -C "$top" hook git pre-commit
+done
+echo "agent-docs：找不到 Python 3.9+，这次提交没有检查文档" >&2
+"""
+    ADD_LINE = f"python {TOOL_REL} hook git pre-commit || exit 1"
+
+    @staticmethod
+    def _file(root: Path) -> tuple[Path | None, bool]:
+        """(pre-commit 的路径, 是不是用户用 core.hooksPath 指定的目录)；不是 git 仓库时路径为 None。"""
         r = run(["git", "rev-parse", "--git-path", "hooks"], root)
         if r.returncode != 0:
+            return None, False
+        custom = bool(run(["git", "config", "core.hooksPath"], root).stdout.strip())
+        return (root / r.stdout.strip()).resolve() / "pre-commit", custom
+
+    @classmethod
+    def _state(cls, pc: Path) -> str:
+        """none 没有；ours 整个文件都是 agent-docs 写的；mixed 用户的脚本里接了一行我们的；foreign 与我们无关。"""
+        if not pc.exists():
+            return "none"
+        code = [l.strip() for l in read_doc(pc).splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        ours = {l.strip() for l in cls.SCRIPT.splitlines()}
+        old = re.compile(r'exec python "[^"]*agentdocs\.py" (hook git )?pre-commit')   # 0.5 及以前只有这一行
+        if code and all(l in ours or old.fullmatch(l) for l in code):
+            return "ours"
+        return "mixed" if any(OUR_HOOK_RE.search(l) for l in code) else "foreign"
+
+    def install(self, root: Path) -> str:
+        pc, custom = self._file(root)
+        if pc is None:
             return "不是 git 仓库，跳过"
-        hooks_dir = (root / r.stdout.strip()).resolve()
-        if run(["git", "config", "core.hooksPath"], root).stdout.strip():
-            return f"设置了 core.hooksPath（{hooks_dir}），未安装；请在那里的 pre-commit 里加一行：python {TOOL_REL} hook git pre-commit"
-        pc = hooks_dir / "pre-commit"
-        if pc.exists() and "agentdocs" not in pc.read_text(encoding="utf-8", errors="replace"):
-            return f"已有别的 pre-commit，未覆盖；请手动在其中加一行：python {TOOL_REL} hook git pre-commit"
-        write_text(pc, "#!/bin/sh\n# agent-docs：受管文档不进主仓库；顺便给文档做快照\n"
-                        f'exec {hook_command("$(git rev-parse --show-toplevel)/", self.name, "pre-commit")}\n')
+        state = self._state(pc)
+        if state == "mixed":
+            return "你自己的 pre-commit 里已经接了 agent-docs，没有改动"
+        if custom:
+            return f"设置了 core.hooksPath（{pc.parent}），未安装；请在那里的 pre-commit 里加一行：{self.ADD_LINE}"
+        if state == "foreign":
+            return f"已有别的 pre-commit，未覆盖；请手动在其中加一行：{self.ADD_LINE}"
+        write_text(pc, self.SCRIPT)
         pc.chmod(0o755)
         return ".git/hooks/pre-commit"
 
@@ -1559,7 +1615,11 @@ def is_our_skill(d: Path) -> bool:
 
 
 def is_link(p: Path) -> bool:
-    return p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+    """符号链接，或 Windows 的目录联接（Path.is_junction 要 Python 3.12 才有，所以自己看重解析标记）。"""
+    try:
+        return p.is_symlink() or getattr(os.lstat(p), "st_reparse_tag", 0) == 0xA0000003   # IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
 
 
 def copy_skill(skills_dir: Path) -> str:
@@ -1578,8 +1638,24 @@ def copy_skill(skills_dir: Path) -> str:
             m = re.search(r'^VERSION = "([^"]+)"', read_doc(installed), re.M)
             if m and parse_version(m.group(1)) > parse_version(VERSION):
                 return f"{dst}：已装的是更新的 {m.group(1)}，未覆盖"
-        shutil.rmtree(target)
-    shutil.copytree(SKILL_DIR, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # 先完整复制到旁边再换上去：中途失败（磁盘满、旧目录被占用）时，原来那份还是好的
+    new, old = (target.with_name(f".{SKILL_NAME}.{kind}-{os.getpid()}") for kind in ("new", "old"))
+    try:
+        shutil.copytree(SKILL_DIR, new, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        if target.exists():
+            target.rename(old)
+        try:
+            new.rename(target)
+        except OSError:
+            if old.exists():
+                old.rename(target)
+            raise
+    except OSError as e:
+        return f"{dst}：没装成，原来的内容没动（{e}）"
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+        if target.exists():   # 万一旧的没能挪回原位，就留着它，别删掉唯一的一份
+            shutil.rmtree(old, ignore_errors=True)
     suffix = f" -> {target}" if target != dst else ""
     return f"{dst}{suffix}（{VERSION}）"
 
@@ -1589,13 +1665,14 @@ def install_skill(targets: list[str] | None, dirs: list[str]) -> int:
         return 1
     if targets is None:
         targets = [] if dirs else DEFAULT_SKILL_TARGETS
-    for t in targets:
-        base, _ = SKILL_TARGETS[t]
-        print(f"[{t}] {copy_skill(Path(base).expanduser())}")
-    for d in dirs:
-        print(f"[dir] {copy_skill(Path(d).expanduser().resolve())}")
+    failed = False
+    for label, base in [(t, Path(SKILL_TARGETS[t][0]).expanduser()) for t in targets] + \
+                       [("dir", Path(d).expanduser().resolve()) for d in dirs]:
+        result = copy_skill(base)
+        failed |= "没装成" in result
+        print(f"[{label}] {result}")
     print("新装的技能一般要新开会话才能被发现")
-    return 0
+    return 1 if failed else 0
 
 
 # ================================================================ main
