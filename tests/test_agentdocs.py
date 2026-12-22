@@ -189,6 +189,97 @@ class Project(ProjectCase):
         self.assertFalse(any(t.startswith(("AGENTS.md", "docs/", ".agents/", ".claude/")) for t in self.main_tracked()))
         self.assertEqual(self.tool("check").returncode, 0)
 
+    def track_and_clone(self):
+        """开 track-docs、提交、克隆一份（像云端会话拿到的那样）。"""
+        self.tool("track-docs", "on")
+        sh(["git", "add", "-A"], self.root)
+        sh(["git", "commit", "-qm", "docs in"], self.root)
+        clone = self.tmp / "clone"
+        sh(["git", "clone", "-q", str(self.root), str(clone)], self.tmp)
+        return clone
+
+    def test_track_docs_round_trip_restores_files(self):
+        files = [self.root / ".gitignore", self.root / "AGENTS.md"]
+        before = [p.read_bytes() for p in files]
+        for _ in range(2):   # 重复执行结果一样
+            self.tool("track-docs", "on")
+        once = [p.read_bytes() for p in files]
+        self.tool("track-docs", "on")
+        self.assertEqual([p.read_bytes() for p in files], once)
+        out = self.tool("track-docs", "off").stdout
+        self.assertEqual([p.read_bytes() for p in files], before)
+        self.assertNotIn("历史提交里仍有", out)       # 文档从没提交过，就不用吓人
+        self.assertIn("本来就是 off", self.tool("track-docs", "off").stdout)
+        self.assertEqual([p.read_bytes() for p in files], before)
+
+    def test_track_docs_keeps_machine_specific_codex_hooks_local(self):
+        """.codex/hooks.json 里是本机绝对路径：不提交；但旧版已经提交过的也不拦。"""
+        self.tool("install-hooks", "--only", "codex")
+        self.assertIn(self.root.as_posix(), (self.root / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+        self.tool("track-docs", "on")
+        sh(["git", "add", "-A"], self.root)
+        self.assertNotIn(".codex/hooks.json", self.main_tracked())
+        sh(["git", "add", "-f", ".codex/hooks.json"], self.root)
+        sh(["git", "commit", "-qm", "docs in"], self.root)
+        self.assertEqual(self.tool("check").returncode, 0)
+
+    def test_track_docs_reports_files_that_stay_ignored(self):
+        with open(self.root / ".gitignore", "a", encoding="utf-8") as f:
+            f.write("CLAUDE.md\n!GEMINI.md\n")
+        out = self.tool("track-docs", "on").stdout
+        self.assertRegex(out, r"CLAUDE\.md（\.gitignore:\d+ 的 CLAUDE\.md）")
+        self.assertNotIn("GEMINI.md（", out)
+        self.assertNotIn("AGENTS.md（", out)
+
+    def test_track_docs_rewritten_rule_line_is_not_lost(self):
+        p = self.root / "AGENTS.md"
+        text = p.read_text(encoding="utf-8")
+        p.write_text(text.replace("- **文档不进主 git 仓库**", "- **文档不进主 git 仓库**（截图除外）"), encoding="utf-8")
+        out = self.tool("track-docs", "on").stdout
+        self.assertIn("（截图除外）", out)                       # 打印出原文
+        self.assertIn("track-docs on 前自动保存", self.doc_log())  # 也存了快照
+
+    def test_track_docs_refuses_uninitialised_dir(self):
+        d = self.tmp / "empty"
+        d.mkdir()
+        r = sh([sys.executable, str(TOOL), "-C", str(d), "track-docs", "on"], d, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(list(d.iterdir()), [])
+
+    def test_tracked_docs_do_not_count_as_code(self):
+        self.tool("track-docs", "on")
+        sh(["git", "add", "-A"], self.root)
+        sh(["git", "commit", "-qm", "docs in"], self.root)
+        self.claude("session-start", session_id="d1")
+        with open(self.root / "AGENTS.md", "a", encoding="utf-8") as f:
+            f.write("<!-- x -->\n")
+        self.assertIsNone(self.claude("stop", session_id="d1"))
+        sh(["git", "commit", "-qam", "docs only"], self.root)
+        self.assertIsNone(self.claude("stop", session_id="d1"))
+        (self.root / "app.py").write_text("print(9)\n", encoding="utf-8")
+        self.assertEqual(self.claude("stop", session_id="d1")["decision"], "block")
+
+    def test_tracked_clone_works_and_knows_state_is_stale(self):
+        """云端克隆：没有 .agentdocs.git，文件的 mtime 全是现在。"""
+        clone = self.track_and_clone()
+        copy = str(clone / ".agents" / "agentdocs" / "agentdocs.py")
+        run_in = lambda *a, input="{}": sh([sys.executable, copy, *a], clone, input=input).stdout
+        self.assertNotIn("可能过时", run_in("context"))
+        start = json.dumps({"session_id": "c1"})
+        self.assertIn("additionalContext", run_in("hook", "claude", "session-start", input=start))
+        (clone / "app.py").write_text("print(3)\n", encoding="utf-8")
+        self.assertIn("只提醒一次", json.loads(run_in("hook", "claude", "stop", input=start))["reason"])   # 收尾提醒也管用
+        out = sh([sys.executable, str(TOOL), "-C", str(clone), "sync"], clone).stdout                      # 不用重新 init
+        self.assertIn("[git] .git/hooks/pre-commit", out)
+        later = {**ENV, "GIT_COMMITTER_DATE": "2037-01-01T00:00:00"}
+        subprocess.run(["git", "commit", "-qam", "会话外的提交"], cwd=clone, env=later, check=True, capture_output=True)
+        again = self.tmp / "again"
+        sh(["git", "clone", "-q", str(clone), str(again)], self.tmp)
+        for p in again.rglob("*.md"):
+            os.utime(p, (2200000000, 2200000000))     # 克隆发生在那次提交之后
+        out = sh([sys.executable, str(again / ".agents/agentdocs/agentdocs.py"), "context"], again).stdout
+        self.assertIn("可能过时", out)
+
     # ---------------------------------------------------------------- Claude Code
     def test_claude_session_start(self):
         out = self.tool("hook", "claude", "session-start", input="{}").stdout

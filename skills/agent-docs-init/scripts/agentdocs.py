@@ -79,8 +79,10 @@ LIMITS = {"AGENTS.md": 80, "docs/state/STATE.md": 60}
 
 # track-docs on：标记文件随主仓库提交，所以云端克隆下来的副本也知道自己是"文档进主仓库"模式
 TRACK_MARK_REL = ".agents/agentdocs/track-docs"
-# 模式切换时，这些行仍然不进主仓库：本地文档仓库、个人权限设置、Claude Code 的 worktree
-TRACKED_IGNORE = ["/.agentdocs.git/", "/.claude/settings.local.json", "/.claude/worktrees/"]
+# track-docs on 时仍然绝不能进主仓库的：本地文档仓库、个人权限设置、Claude Code 的 worktree（pre-commit 会拒绝）
+LOCAL_ONLY = [".agentdocs.git", ".claude/settings.local.json", ".claude/worktrees"]
+# track-docs on 时留在 .gitignore 里的行。.codex/hooks.json 写的是本机绝对路径，换台机器就失效，由各机器自己 install-hooks
+TRACKED_IGNORE = ["/.agentdocs.git/", "/.claude/settings.local.json", "/.claude/worktrees/", "/.codex/hooks.json"]
 UNTRACKED_IGNORE_HEADER = "# agent-docs：给 agent 读的文档不进主仓库（版本在 .agentdocs.git）"
 TRACKED_IGNORE_HEADER = "# agent-docs：track-docs on，文档随私有仓库提交；以下仍不提交"
 RULE_UNTRACKED_PREFIX = "- **文档不进主 git 仓库**"
@@ -104,8 +106,8 @@ def default_root() -> Path:
     return HERE.parent.parent.parent if is_project_copy() else Path.cwd()
 
 
-def run(args: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+def run(args: list[str], cwd: Path, env: dict | None = None, stdin: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
 
 
 # git 执行 hook 时会设置 GIT_INDEX_FILE 等变量；文档仓库若继承它们，会把文档写进主仓库的索引（2026-11-19 的事故）
@@ -306,7 +308,7 @@ def docs_tracked(root: Path) -> bool:
 
 def tracked_private(root: Path) -> list[str]:
     """track-docs on 时也绝不能进主仓库的文件，若已被跟踪就列出来。"""
-    return git_paths(root, "ls-files", "-z", "--", *[l.strip("/") for l in TRACKED_IGNORE])
+    return git_paths(root, "ls-files", "-z", "--", *LOCAL_ONLY)
 
 
 MIN_PYTHON = "import sys; sys.exit(sys.version_info < (3, 9))"   # 当 python -c 的参数：版本够就退出 0
@@ -350,8 +352,13 @@ def git_facts(root: Path) -> str:
     if not (root / ".git").exists() or run(["git", "rev-parse", "HEAD"], root).returncode != 0:
         return ""
     state = root / STATE_REL
+    status = git_status(root)
     # 宽限：收尾写完 STATE 紧接着的 commit / 小改动（包括 init 自己改的 .gitignore），本来就是 STATE 已记录的工作
     since = state.stat().st_mtime + STALE_SLACK if state.exists() else None
+    if since is not None and docs_tracked(root) and STATE_REL not in [p for _, p in status]:
+        # 文档随主仓库提交时看它最后一次提交的时间：刚克隆下来的文件 mtime 都是现在，看不出过时
+        ct = run(["git", "log", "-1", "--format=%ct", "--", STATE_REL], root).stdout.strip()
+        since = int(ct) + STALE_SLACK if ct.isdigit() else since
     branch = run(["git", "branch", "--show-current"], root).stdout.strip() or "（detached HEAD）"
     out = [f"- 分支 `{branch}`，最近提交（* = STATE.md 更新之后的）："]
     newer = 0
@@ -364,7 +371,7 @@ def git_facts(root: Path) -> str:
             out.append(f"  - {'* ' if star else ''}{text}")
         elif not star:
             break
-    changed = [(code.strip(), path) for code, path in git_status(root) if not is_managed(path)]
+    changed = [(code.strip(), path) for code, path in status if not is_managed(path)]
     stale_files = [p for _, p in changed if since is not None and (root / p).exists()
                    and (root / p).stat().st_mtime > since]
     if changed:
@@ -715,11 +722,13 @@ def _digest(*chunks: str | bytes) -> str:
 def code_fingerprint(root: Path) -> str | None:
     if not (root / ".git").exists():
         return None
-    # 不跑 git diff（大仓库慢）：HEAD + 状态列表 + 每个脏文件的 mtime，足以发现"本会话动过代码"
-    head = run(["git", "rev-parse", "HEAD"], root).stdout.strip()
-    status = git_status(root)
+    # 不跑 git diff（大仓库慢）：HEAD 的顶层树 + 状态列表 + 每个脏文件的 mtime，足以发现"本会话动过代码"。
+    # 文档不算代码：track-docs on 时只改、只提交文档，不该提醒"改了代码"
+    tops = {m.split("/")[0] for m in managed()}
+    tree = [e for e in git_paths(root, "ls-tree", "-z", "HEAD") if e.partition("\t")[2] not in tops]
+    status = [(code, p) for code, p in git_status(root) if not is_managed(p)]
     mtimes = [f"{p}:{(root / p).stat().st_mtime_ns}" for _, p in status if (root / p).is_file()]
-    return _digest(head, repr(status), *mtimes)
+    return _digest(*tree, repr(status), *mtimes)
 
 
 def docs_fingerprint(root: Path) -> str:
@@ -753,7 +762,14 @@ def _save_sessions(sf: Path, data: dict) -> bool:
 
 
 def session_begin(root: Path, sid: str) -> None:
-    if not sid or not (root / ".agentdocs.git").is_dir():
+    if not sid:
+        return
+    if docs_tracked(root):   # 云端刚克隆下来的项目还没有文档仓库
+        try:
+            ensure_docrepo(root)
+        except SnapshotError:
+            return
+    if not (root / ".agentdocs.git").is_dir():
         return
     sf, data = _sessions(root)
     if "code" in data.get(sid, {}):
@@ -804,8 +820,7 @@ def pre_read_reason(root: Path, sid: str, file_path: str, who: str = "claude") -
 def rejected_staged(root: Path) -> list[str]:
     staged = git_paths(root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z")
     if docs_tracked(root):
-        private = [l.strip("/") for l in TRACKED_IGNORE]
-        return [s for s in staged if any(s == p or s.startswith(p + "/") for p in private)]
+        return [s for s in staged if any(s == p or s.startswith(p + "/") for p in LOCAL_ONLY)]
     return [s for s in staged if is_managed(s)]
 
 
@@ -1508,11 +1523,29 @@ def swap_rule(root: Path, old_prefix: str, new_line: str) -> bool:
     return True
 
 
+def still_ignored(root: Path) -> list[str]:
+    """track-docs on 之后仍被别的忽略规则（用户自己的 .gitignore、全局忽略文件…）挡着、提交不进去的文档。"""
+    if not (root / ".git").exists():
+        return []
+    files = [p.relative_to(root).as_posix() for p in iter_md(root)] + [TOOL_REL, TRACK_MARK_REL, ".claude/settings.json"]
+    # -v 的输出每 4 段一组：规则所在文件、行号、规则、路径；以 ! 开头的规则是"不忽略"
+    parts = run(["git", "check-ignore", "-v", "-z", "--stdin"], root, stdin="\0".join(files)).stdout.split("\0")
+    return [f"{path}（{src}:{line} 的 {pat}）" for src, line, pat, path in zip(*[iter(parts)] * 4) if not pat.startswith("!")]
+
+
 def track_docs(root: Path, mode: str) -> int:
     on = docs_tracked(root)
     if mode == "status":
         print("track-docs on：文档随主仓库提交（只用于私有仓库）" if on else "track-docs off：文档不进主仓库（默认）")
         return 0
+    if not (root / TOOL_REL).exists() and not (root / ".agentdocs.git").exists():
+        print(f"{root} 还没有初始化；先用 init")
+        return 1
+    if on != (mode == "on"):
+        try:
+            commit(root, f"track-docs {mode} {AUTO_SAVE}")   # 下面要改 AGENTS.md
+        except SnapshotError as e:
+            print(e)
     if mode == "on":
         write_text(root / TRACK_MARK_REL,
                    "本项目的 agent 文档随主仓库提交（agent-docs track-docs on）。只用于 GitHub 私有仓库。\n"
@@ -1524,6 +1557,10 @@ def track_docs(root: Path, mode: str) -> int:
             print("AGENTS.md：规则改为「文档随私有仓库提交，转公开前必须先审查」")
         elif not any(bare(l).startswith(RULE_TRACKED_PREFIX) for l in raw_lines(read_raw(root / "AGENTS.md"))):
             print("AGENTS.md：没找到「文档不进主 git 仓库」那一行，请手动在 §3 加上：\n  " + RULE_TRACKED)
+        ignored = still_ignored(root)
+        if ignored:
+            print("注意：这些文档还被别的规则忽略着，提交不进去，请自己改那条规则：\n  "
+                  + "\n  ".join(ignored[:10]) + ("\n  …" if len(ignored) > 10 else ""))
         print("已开启 track-docs：文档可以随主仓库提交。这个仓库只能是私有的；转公开前先 track-docs off 并清理历史")
         return 0
     # off
@@ -1534,9 +1571,10 @@ def track_docs(root: Path, mode: str) -> int:
     untrack_managed(root)
     if swap_rule(root, RULE_TRACKED_PREFIX, RULE_UNTRACKED):
         print("AGENTS.md：规则改回「文档不进主 git 仓库」")
-    print("已关闭 track-docs：文档不再进主仓库。注意：主仓库的历史提交里仍有这些文档，"
-          "公开前要重写历史（如 git filter-repo --invert-paths --path AGENTS.md --path CLAUDE.md --path GEMINI.md "
-          "--path docs --path .agents --path .claude），或另建一个干净的仓库")
+    print("已关闭 track-docs：文档不再进主仓库" if on else "track-docs 本来就是 off")
+    if (root / ".git").exists() and run(["git", "log", "-1", "--all", "--format=%h", "--", *managed()], root).stdout.strip():
+        print("注意：主仓库的历史提交里仍有这些文档，公开前要重写历史（如 git filter-repo --invert-paths "
+              + " ".join(f"--path {p}" for p in [*CORE_MANAGED, ".claude", ".codex/hooks.json"]) + "），或另建一个干净的仓库")
     return 0
 
 
@@ -1596,7 +1634,7 @@ def init(root: Path, name: str) -> int:
 def sync(root: Path) -> int:
     if not require_home("sync"):
         return 1
-    if not (root / ".agentdocs.git").exists():
+    if not (root / ".agentdocs.git").exists() and not docs_tracked(root):   # track-docs on 的项目克隆下来时没有它，照样能 sync
         print(f"{root} 还没有初始化（没有 .agentdocs.git）；用 init")
         return 1
     copy_tool(root)
