@@ -44,6 +44,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -103,9 +104,8 @@ def default_root() -> Path:
     return HERE.parent.parent.parent if is_project_copy() else Path.cwd()
 
 
-def run(args: list[str], cwd: Path, check: bool = False, env: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", check=check, env=env)
+def run(args: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
 
 
 # git 执行 hook 时会设置 GIT_INDEX_FILE 等变量；文档仓库若继承它们，会把文档写进主仓库的索引（2026-11-19 的事故）
@@ -113,9 +113,18 @@ _HOOK_VARS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_O
               "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"}
 
 
-def dgit(root: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if k not in _HOOK_VARS}
-    return run(["git", f"--git-dir={root / '.agentdocs.git'}", f"--work-tree={root}", *args], root, check, env)
+# 文档仓库不受用户全局配置影响：不跑全局 hook 目录里的 hook；输出一律 UTF-8（设了 GBK 时按前缀认快照会认错）
+_DOC_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "i18n.commitEncoding=utf-8", "-c", "i18n.logOutputEncoding=utf-8",
+               "-c", "log.showSignature=false"]
+
+
+def clean_env() -> dict:
+    return {k: v for k, v in os.environ.items() if k not in _HOOK_VARS}
+
+
+def dgit(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return run(["git", *_DOC_CONFIG, f"--git-dir={root / '.agentdocs.git'}", f"--work-tree={root}", "--literal-pathspecs",
+                *args], root, env=clean_env())
 
 
 def git_paths(root: Path, *args: str) -> list[str]:
@@ -325,7 +334,7 @@ def git_facts(root: Path) -> str:
     branch = run(["git", "branch", "--show-current"], root).stdout.strip() or "（detached HEAD）"
     out = [f"- 分支 `{branch}`，最近提交（* = STATE.md 更新之后的）："]
     newer = 0
-    log = run(["git", "log", "-200", "--format=%ct\t%h %ad %s", "--date=format:%Y-%m-%d %H:%M"], root)
+    log = run(["git", "-c", "i18n.logOutputEncoding=utf-8", "-c", "log.showSignature=false", "log", "-200", "--format=%ct\t%h %ad %s", "--date=format:%Y-%m-%d %H:%M"], root)
     for i, line in enumerate(log.stdout.splitlines()):
         ts, _, text = line.partition("\t")
         star = since is not None and ts.isdigit() and int(ts) > since
@@ -659,7 +668,10 @@ def find(root: Path, query: str, rel: str | None) -> int:
 def guard(root: Path, msg: str) -> list[str]:
     errors = check(root)
     if not errors:
-        commit(root, msg)
+        try:
+            commit(root, msg)
+        except SnapshotError as e:
+            errors = [str(e)]
     return errors
 
 
@@ -704,15 +716,29 @@ def _sessions(root: Path) -> tuple[Path, dict]:
     return sf, data if isinstance(data, dict) else {}
 
 
+def _save_sessions(sf: Path, data: dict) -> bool:
+    """先写临时文件再替换：几个会话同时写时，别的会话不会读到半截 JSON。存不下返回 False，由调用方放行。"""
+    tmp = sf.with_name(f"{sf.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(dict(list(data.items())[-MAX_SESSIONS:])), encoding="utf-8")
+        os.replace(tmp, sf)
+        return True
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
 def session_begin(root: Path, sid: str) -> None:
-    if not sid or not (root / ".agentdocs.git").exists():
+    if not sid or not (root / ".agentdocs.git").is_dir():
         return
     sf, data = _sessions(root)
-    if sid in data:
+    if "code" in data.get(sid, {}):
         return  # resume / compact 时 session_id 不变：保留最初的基线
-    data[sid] = {"code": code_fingerprint(root), "docs": docs_fingerprint(root), "nudged": False}
-    data = dict(list(data.items())[-MAX_SESSIONS:])
-    sf.write_text(json.dumps(data), encoding="utf-8")
+    data.setdefault(sid, {}).update(code=code_fingerprint(root), docs=docs_fingerprint(root), nudged=False)
+    _save_sessions(sf, data)
 
 
 def session_nudge(root: Path, sid: str) -> str | None:
@@ -724,7 +750,8 @@ def session_nudge(root: Path, sid: str) -> str | None:
     if code_fingerprint(root) == base["code"] or docs_fingerprint(root) != base["docs"]:
         return None
     base["nudged"] = True
-    sf.write_text(json.dumps(data), encoding="utf-8")
+    if not _save_sessions(sf, data):
+        return None   # 记不住"提醒过了"就不提醒，免得每回合都拦
     return ("agent-docs 提醒（每个会话只提醒一次）：本会话改了代码，但 docs/state/ 还没动。\n"
             "- 如果这是阶段收尾、用户要暂停，或你做出了下次需要知道的决定：按 AGENTS.md 的收尾协议更新 STATE.md"
             "（必要时写 journal），再结束\n"
@@ -733,16 +760,14 @@ def session_nudge(root: Path, sid: str) -> str | None:
 
 def session_first_deny(root: Path, sid: str, rel: str) -> bool:
     """本会话第一次整份读 rel → 记下并返回 True（拦）；之后返回 False（放行）。记不了会话时一律放行。"""
-    if not sid or not (root / ".agentdocs.git").exists():
+    if not sid or not (root / ".agentdocs.git").is_dir():
         return False
     sf, data = _sessions(root)
     denied = data.setdefault(sid, {}).setdefault("denied", [])
     if rel in denied:
         return False
     denied.append(rel)
-    data = dict(list(data.items())[-MAX_SESSIONS:])
-    sf.write_text(json.dumps(data), encoding="utf-8")
-    return True
+    return _save_sessions(sf, data)
 
 
 def pre_read_reason(root: Path, sid: str, file_path: str, who: str = "claude") -> str | None:
@@ -978,20 +1003,20 @@ class Antigravity(Harness):
         n = payload.get("executionNum")
         if not isinstance(n, int):
             return False
-        if not sid:
+        if not sid or not (root / ".agentdocs.git").is_dir():
             return n > 0   # 记不了会话：宁可少拦，不能死循环
         _, data = _sessions(root)
         return (data.get(sid) or {}).get("blocked_at") == n - 1
 
     @staticmethod
-    def _remember_block(root: Path, sid: str, payload: dict) -> None:
+    def _remember_block(root: Path, sid: str, payload: dict) -> bool:
+        """记下在第几次执行拦的；返回能不能拦（该记却存不下就别拦，否则下次认不出续跑，会一直拦下去）。"""
         n = payload.get("executionNum")
-        if not sid or not isinstance(n, int) or not (root / ".agentdocs.git").exists():
-            return
+        if not sid or not isinstance(n, int) or not (root / ".agentdocs.git").is_dir():
+            return True
         sf, data = _sessions(root)
         data.setdefault(sid, {})["blocked_at"] = n
-        data = dict(list(data.items())[-MAX_SESSIONS:])
-        sf.write_text(json.dumps(data), encoding="utf-8")
+        return _save_sessions(sf, data)
 
     def handle(self, event: str, root: Path, payload: dict) -> int:
         # 输出一律 ASCII 转义：Windows 上 hook 的管道可能按 GBK 解码
@@ -1019,15 +1044,10 @@ class Antigravity(Harness):
                 return 0
             errors = guard(root, f"auto: Antigravity 回合结束 {date.today().isoformat()}")
             if not self._is_continuation(root, sid, payload):   # 续跑那一回合照常校验 + 快照，但不再拦，避免死循环
-                if errors:
-                    reason = "agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
-                    self._remember_block(root, sid, payload)
+                reason = ("agent-docs 文档检查未通过，按 AGENTS.md 的收尾协议修好再结束：\n" + "\n".join("- " + e for e in errors)
+                          if errors else session_nudge(root, sid))
+                if reason and self._remember_block(root, sid, payload):
                     print(json.dumps({"decision": "continue", "reason": reason}))
-                    return 0
-                nudge = session_nudge(root, sid)
-                if nudge:
-                    self._remember_block(root, sid, payload)
-                    print(json.dumps({"decision": "continue", "reason": nudge}))
                     return 0
             print(json.dumps({"decision": "allow"}))
             return 0
@@ -1079,7 +1099,10 @@ class GitPreCommit(Harness):
                 print("  - " + b)
             print(f"处理：git restore --staged -- {quote_paths(managed_roots(bad))}（文档版本由 .agentdocs.git 管）")
             return 1
-        guard(root, "auto: 主仓库提交时快照")  # 文档有问题不拦主仓库的提交，只是不快照
+        # 文档有问题、快照存不进去，都不拦主仓库的提交；存不进去时说一声，免得一直没有快照却没人知道
+        for e in guard(root, "auto: 主仓库提交时快照"):
+            if e.startswith("快照失败"):
+                print(f"agent-docs：{e}（不影响这次提交）", file=sys.stderr)
         return 0
 
 
@@ -1223,27 +1246,77 @@ def check(root: Path) -> list[str]:
 
 # ================================================================ snapshot / restore
 
+class SnapshotError(Exception):
+    """.agentdocs.git 打不开、被占用或写不进去。只影响快照，不能连累主仓库的提交，也绝不自动删它。"""
+
+    def __init__(self, root: Path, r: subprocess.CompletedProcess):
+        gd = root / ".agentdocs.git"
+        detail = " ".join((r.stderr or r.stdout).split()) or f"git 退出码 {r.returncode}"
+        lock = re.search(r"\.agentdocs\.git[/\\]([^'\"]*?\.lock)\b", r.stderr)
+        if lock:
+            detail = f"文档仓库被锁住了（.agentdocs.git/{lock.group(1)}）"
+            how = "有别的 git 正在用它，或上次中断留下了锁；确认没有别的 git 在跑，就删掉这个文件再试"
+        else:
+            how = (f'先看 git --git-dir="{gd}" fsck；修不好就把 .agentdocs.git 挪到项目外面留底（历史还在里面），'
+                   "再跑 snapshot 会新建一个")
+        super().__init__(f"快照失败：{detail}。{how}")
+
+
+# 快照要逐字节存、逐字节还原：主仓库的 .gitattributes（换行转换、LFS 等 filter）不能作用到文档仓库
+DOC_ATTRIBUTES = "* -text !eol !ident !filter !working-tree-encoding\n"
+LOCK_TRIES, LOCK_WAIT = 6, 0.4   # 几个会话同时收尾会抢同一把锁：等一会儿再试，共约 2 秒
+
+
 def ensure_docrepo(root: Path) -> None:
     gd = root / ".agentdocs.git"
-    if gd.exists():
-        return
-    run(["git", "init", "--bare", "-q", str(gd)], root, check=True)
-    for k, v in [("core.bare", "false"), ("status.showUntrackedFiles", "no"), ("core.autocrlf", "false")]:
-        run(["git", f"--git-dir={gd}", "config", k, v], root, check=True)
-    (gd / "description").write_text("agent-docs 本地文档仓库：不推送到任何远端\n", encoding="utf-8")
+    if dgit(root, "rev-parse", "--git-dir").returncode != 0:
+        # 还没有，或只建到一半、丢了 HEAD：对已有仓库再跑 git init 只补缺的文件，不动已有的提交
+        r = run(["git", "init", "--bare", "-q", str(gd)], root, env=clean_env())
+        if r.returncode == 0:
+            r = dgit(root, "rev-parse", "--git-dir")
+        if r.returncode != 0:
+            raise SnapshotError(root, r)
+        for k, v in [("core.bare", "false"), ("status.showUntrackedFiles", "no"), ("core.autocrlf", "false")]:
+            dgit(root, "config", k, v)
+        (gd / "description").write_text("agent-docs 本地文档仓库：不推送到任何远端\n", encoding="utf-8")
+        heads = dgit(root, "for-each-ref", "--format=%(refname)", "refs/heads").stdout.split()
+        if len(heads) == 1:   # 补出来的 HEAD 可能指向别的默认分支名，接回原来的历史
+            dgit(root, "symbolic-ref", "HEAD", heads[0])
+    attrs = gd / "info" / "attributes"
+    if read_raw(attrs) != DOC_ATTRIBUTES:
+        write_raw(attrs, DOC_ATTRIBUTES)
+
+
+def _dgit_write(root: Path, *args: str) -> subprocess.CompletedProcess:
+    for i in range(LOCK_TRIES):
+        r = dgit(root, *args)
+        if r.returncode == 0 or ".lock" not in r.stderr:
+            break
+        if i < LOCK_TRIES - 1:
+            time.sleep(LOCK_WAIT)
+    return r
 
 
 def commit(root: Path, msg: str) -> str:
-    """把受管路径提交到文档仓库；返回 commit 摘要，无变化返回空串。"""
+    """把受管路径提交到文档仓库；返回 commit 摘要，无变化返回空串。存不了抛 SnapshotError。"""
     ensure_docrepo(root)
     tracked = dgit(root, "ls-files", "-z").stdout.split("\0")
     paths = [p for p in managed() if (root / p).exists() or any(t == p or t.startswith(p + "/") for t in tracked)]
     if not paths:
         return ""
-    dgit(root, "add", "-f", "-A", "--", *paths, check=True)
+    r = _dgit_write(root, "add", "-f", "-A", "--", *paths)
+    if r.returncode != 0:
+        raise SnapshotError(root, r)
     if dgit(root, "diff", "--cached", "--quiet").returncode == 0:
         return ""
-    dgit(root, "commit", "-q", "--no-verify", "-m", msg, check=True)
+    # 没配过 git 身份的机器（新电脑、云端容器）也要能快照；签名和 hook 都用不着
+    who = [] if dgit(root, "var", "GIT_COMMITTER_IDENT").returncode == 0 else \
+        ["-c", "user.name=agent-docs", "-c", "user.email=agent-docs@localhost"]
+    r = _dgit_write(root, *who, "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", msg.strip() or "snapshot")
+    if r.returncode != 0:
+        if dgit(root, "diff", "--cached", "--quiet").returncode == 0:
+            return ""   # 另一个会话刚把同样的内容提交了
+        raise SnapshotError(root, r)
     return dgit(root, "log", "-1", "--format=%h %s").stdout.strip()
 
 
@@ -1253,16 +1326,31 @@ def snapshot(root: Path, msg: str) -> int:
         print_errors(errors)
         print("未快照：先修好上面的问题")
         return 1
-    done = commit(root, msg)
+    try:
+        done = commit(root, msg)
+    except SnapshotError as e:
+        print(e)
+        return 1
     print(f"已快照：{done}" if done else "文档检查通过；与上次快照相比无变化")
     return 0
 
 
+AUTO_SAVE = "前自动保存"   # 出现在提交说明里 = 改动之前顺手存的，不是"正常"快照
+
+
 def restore(root: Path, path: str, rev: str | None) -> int:
-    if rev is None:  # 默认：最近一次"正常"快照，跳过 restore 前自动保存的那些
+    if not (root / ".agentdocs.git").exists():
+        print("还没有快照")
+        return 1
+    try:
+        ensure_docrepo(root)
+    except SnapshotError as e:
+        print(e)
+        return 1
+    if rev is None:  # 默认：最近一次"正常"快照，跳过 restore 等操作之前自动保存的那些
         for line in dgit(root, "log", "--format=%H\t%s").stdout.splitlines():
             h, _, subj = line.partition("\t")
-            if not subj.startswith("restore 前"):
+            if AUTO_SAVE not in subj:
                 rev = h
                 break
         else:
@@ -1273,8 +1361,12 @@ def restore(root: Path, path: str, rev: str | None) -> int:
         print(f"找不到版本 {rev}；用 log 查看")
         return 1
     sha = full.stdout.strip()
-    saved = commit(root, f"restore 前自动保存（将恢复 {path} 到 {sha[:7]}）")
-    r = dgit(root, "checkout", sha, "--", path)
+    try:
+        saved = commit(root, f"restore {AUTO_SAVE}（将恢复 {path} 到 {sha[:7]}）")
+    except SnapshotError as e:
+        print(f"当前内容存不下来，没有恢复，文件没动。{e}")
+        return 1
+    r = _dgit_write(root, "checkout", sha, "--", path)
     if r.returncode != 0:
         print(r.stderr.strip())
         return 1
@@ -1437,7 +1529,10 @@ def init(root: Path, name: str) -> int:
     copy_tool(root)
     ensure_gitignore(root)
     untrack_managed(root)
-    ensure_docrepo(root)
+    try:
+        ensure_docrepo(root)   # 就算下面的校验没过、没有第一次快照，仓库也要先建好
+    except SnapshotError as e:
+        print(e)
     install_hooks(root)
     return snapshot(root, f"init {today}")
 
@@ -1512,8 +1607,9 @@ def print_errors(errors: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(prog="agentdocs", description=f"agent-docs {VERSION}")
     ap.add_argument("-C", dest="root", help="项目根目录")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1574,7 +1670,7 @@ def main(argv: list[str] | None = None) -> int:
         r = dgit(root, "log", "--format=%h %ad %s", "--date=format:%Y-%m-%d %H:%M", "-30",
                  *(["--", a.path] if a.path else []))
         print(r.stdout or r.stderr or "（还没有快照）")
-        return 0
+        return 0 if r.returncode == 0 else 1
     if a.cmd == "restore":
         return restore(root, a.path, a.rev)
     if a.cmd == "install-hooks":

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -34,12 +35,23 @@ def sh(args, cwd, input=None, check=True):
     return r
 
 
+def rmtree(path):
+    """git 的对象文件是只读的，Windows 上 shutil.rmtree 直接删会失败，临时目录就一直留着。"""
+    for d, _, files in os.walk(path):
+        for name in files:
+            p = os.path.join(d, name)
+            if not os.path.islink(p):
+                os.chmod(p, 0o600)
+    shutil.rmtree(path)
+
+
 class ProjectCase(unittest.TestCase):
     """一个刚 init 好的临时项目。DIRNAME 改成带中文和空格的，就顺带覆盖这类路径。"""
     DIRNAME = "demo"
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="agentdocs-test-"))
+        self.addCleanup(rmtree, self.tmp)
         self.root = self.tmp / self.DIRNAME
         self.root.mkdir()
         sh(["git", "init", "-q"], self.root)
@@ -48,9 +60,6 @@ class ProjectCase(unittest.TestCase):
         sh(["git", "commit", "-qm", "init"], self.root)
         sh([sys.executable, str(TOOL), "-C", str(self.root), "init", "--name", "demo"], self.root)
         self.copy = self.root / ".agents" / "agentdocs" / "agentdocs.py"
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def tool(self, *args, input=None, check=True):
         return sh([sys.executable, str(self.copy), *args], self.root, input=input, check=check)
@@ -785,17 +794,168 @@ class PathsAndEncodings(ProjectCase):
         self.assertIn("找不到路径", r.stdout)
 
 
+class DocRepo(ProjectCase):
+    """.agentdocs.git 损坏、被占用、受用户 git 配置影响时：说清楚、不丢东西、不连累主仓库。"""
+    DIRNAME = "我的 项目"
+
+    def setUp(self):
+        super().setUp()
+        self.gd = self.root / ".agentdocs.git"
+        self.state = self.root / "docs" / "state" / "STATE.md"
+
+    def edit_state(self, text="改动\n"):
+        with open(self.state, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def with_config(self, *args, env=None, **config):
+        """带着某些全局 git 配置跑工具。"""
+        extra = {"GIT_CONFIG_COUNT": str(len(config))}
+        for i, (k, v) in enumerate(config.items()):
+            extra |= {f"GIT_CONFIG_KEY_{i}": k.replace("__", "."), f"GIT_CONFIG_VALUE_{i}": v}
+        return subprocess.run([sys.executable, str(self.copy), *args], cwd=self.root, input="{}", capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", env={**(env or ENV), **extra})
+
+    def test_stale_lock_is_explained_and_does_not_block_main_commit(self):
+        self.edit_state()
+        lock = self.gd / "index.lock"
+        lock.write_text("", encoding="utf-8")
+        r = self.tool("snapshot", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("快照失败", r.stdout)
+        self.assertIn(".agentdocs.git/index.lock", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        (self.root / "app.py").write_text("print(2)\n", encoding="utf-8")
+        r = sh(["git", "commit", "-qam", "code"], self.root)
+        self.assertIn("不影响这次提交", r.stderr)
+        before = self.state.read_bytes()
+        r = self.tool("restore", "docs/state/STATE.md", check=False)      # 存不下当前内容就不能恢复
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertTrue(lock.exists())                                    # 不替用户删锁
+        lock.unlink()
+        self.assertIn("已快照", self.tool("snapshot").stdout)
+
+    def test_short_lock_is_waited_out(self):
+        self.edit_state()
+        lock = self.gd / "index.lock"
+        lock.write_text("", encoding="utf-8")
+        timer = threading.Timer(0.8, lock.unlink)
+        timer.start()
+        try:
+            self.assertIn("已快照", self.tool("snapshot").stdout)
+        finally:
+            timer.join()
+
+    def test_half_created_repo_is_completed(self):
+        rmtree(self.gd)
+        self.gd.mkdir()
+        self.assertIn("已快照", self.tool("snapshot").stdout)
+
+    def test_missing_head_reconnects_history(self):
+        old = self.doc_log()
+        sh(["git", f"--git-dir={self.gd}", "branch", "-m", "以前的分支"], self.root)
+        (self.gd / "HEAD").unlink()
+        self.edit_state()
+        self.assertIn("已快照", self.tool("snapshot").stdout)
+        self.assertIn(old.strip(), self.doc_log())
+
+    def test_corrupt_repo_is_reported_and_kept(self):
+        self.edit_state()
+        (self.gd / "HEAD").write_bytes(b"\0" * 20)
+        files = sorted(p.relative_to(self.gd) for p in self.gd.rglob("*") if p.is_file())
+        for args in (["snapshot"], ["restore", "AGENTS.md"]):
+            r = self.tool(*args, check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("快照失败", r.stdout)
+            self.assertIn("挪到项目外面留底", r.stdout)
+            self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertIn("快照失败", json.loads(self.tool("hook", "claude", "stop", input="{}").stdout)["reason"])
+        (self.root / "app.py").write_text("print(2)\n", encoding="utf-8")
+        sh(["git", "commit", "-qam", "code"], self.root)
+        self.assertEqual(sorted(p.relative_to(self.gd) for p in self.gd.rglob("*") if p.is_file()), files)
+
+    def test_snapshot_is_byte_exact_despite_gitattributes(self):
+        (self.root / ".gitattributes").write_text("* text=auto eol=lf\n*.md filter=没有这个\n", encoding="utf-8")
+        raw = b"\xef\xbb\xbf" + self.state.read_bytes().replace(b"\n", b"\r\n")
+        self.state.write_bytes(raw)
+        self.tool("snapshot")
+        self.state.write_bytes(b"bad\n")
+        self.tool("restore", "docs/state/STATE.md")
+        self.assertEqual(self.state.read_bytes(), raw)
+
+    def test_works_without_git_identity(self):
+        env = {k: v for k, v in ENV.items() if not k.startswith(("GIT_AUTHOR", "GIT_COMMITTER"))}
+        env |= {"HOME": str(self.tmp), "USERPROFILE": str(self.tmp), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        self.edit_state()
+        r = self.with_config("snapshot", env=env, user__useConfigOnly="true")
+        self.assertIn("已快照", r.stdout, r.stderr)
+
+    def test_ignores_users_signing_hooks_and_log_encoding(self):
+        hooks = self.tmp / "全局 hooks"
+        hooks.mkdir()
+        for name in ("prepare-commit-msg", "post-commit"):
+            (hooks / name).write_text("#!/bin/sh\ntouch \"$(git rev-parse --show-toplevel)/hook-ran\"\nexit 1\n", encoding="utf-8", newline="\n")
+            (hooks / name).chmod(0o755)
+        conf = dict(commit__gpgsign="true", gpg__program="no-such-gpg", core__hooksPath=hooks.as_posix(),
+                    i18n__logOutputEncoding="gbk", log__showSignature="true")
+        good = (self.root / "AGENTS.md").read_bytes()
+        for bad in ("坏一", "坏二"):    # 第二次恢复时，最近一次快照是"restore 前自动保存"，不能恢复成它
+            (self.root / "AGENTS.md").write_text(bad, encoding="utf-8")
+            r = self.with_config("restore", "AGENTS.md", **conf)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((self.root / "AGENTS.md").read_bytes(), good)
+        self.assertFalse((self.root / "hook-ran").exists())
+
+    def test_restore_path_is_literal(self):
+        for name in ("[a].md", "a.md"):
+            (self.root / "docs" / "state" / name).write_text("好\n", encoding="utf-8")
+        index = self.root / "docs" / "state" / "INDEX.md"
+        index.write_text(index.read_text(encoding="utf-8") + "\n- [1](<[a].md>)\n- [2](a.md)\n", encoding="utf-8")
+        self.tool("snapshot")
+        for name in ("[a].md", "a.md"):
+            (self.root / "docs" / "state" / name).write_text("坏\n", encoding="utf-8")
+        self.tool("restore", "docs/state/[a].md")
+        self.assertEqual((self.root / "docs/state/[a].md").read_text(encoding="utf-8"), "好\n")
+        self.assertEqual((self.root / "docs/state/a.md").read_text(encoding="utf-8"), "坏\n")
+
+    def test_restore_without_repo_creates_nothing(self):
+        rmtree(self.gd)
+        r = self.tool("restore", "AGENTS.md", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("还没有快照", r.stdout)
+        self.assertFalse(self.gd.exists())
+
+    def test_antigravity_stop_cannot_loop_without_docrepo(self):
+        """没有 .agentdocs.git 就记不住"上次拦过"：文档有错时只能在第一次执行拦，否则永远停不下来。"""
+        self.break_docs()
+        rmtree(self.gd)
+        base = {"conversationId": "c1", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
+        got = [json.loads(self.tool("hook", "antigravity", "stop", input=json.dumps({**base, "executionNum": n})).stdout)["decision"]
+               for n in range(3)]
+        self.assertEqual(got, ["continue", "allow", "allow"])
+
+    def test_non_git_project(self):
+        root = self.tmp / "不是 git"
+        root.mkdir()
+        out = sh([sys.executable, str(TOOL), "-C", str(root), "init", "--name", "x"], root).stdout
+        self.assertIn("[git] 未检测到，跳过", out)
+        self.assertIn("已快照", out)
+        copy = str(root / ".agents" / "agentdocs" / "agentdocs.py")
+        for args in (["check"], ["context"], ["track-docs", "on"], ["track-docs", "off"], ["snapshot"]):
+            sh([sys.executable, copy, *args], root)
+        for event in ("session-start", "stop"):
+            sh([sys.executable, copy, "hook", "claude", event], root, input='{"session_id": "s"}')
+
+
 class Skill(unittest.TestCase):
     """技能包：自包含、可装到任意 harness 的技能目录、装好的那份能独立 init。"""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="agentdocs-skill-"))
+        self.addCleanup(rmtree, self.tmp)
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.env = {**ENV, "HOME": str(self.home), "USERPROFILE": str(self.home)}
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_tool(self, tool, *args, check=True):
         r = subprocess.run([sys.executable, str(tool), *args], cwd=self.tmp, capture_output=True, text=True,
