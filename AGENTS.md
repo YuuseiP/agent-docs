@@ -2,7 +2,7 @@
 
 本项目是工具本身；它自己的文档正常进 git，不用 agent-docs 管理（不要对本目录跑 init）。
 
-- 用法、守护分层、新增 harness 的步骤：[README.md](README.md)
+- 用法、守护分层、新增 harness 的步骤：[docs/REFERENCE.md](docs/REFERENCE.md)；README 只放对外介绍，里面的数字要有实测依据
 - 技能包：`skills/agent-docs-init/`（自包含，整体复制到任意 harness 的技能目录即可用）
   - 代码：`scripts/agentdocs.py`（单文件，会被复制进各项目，只能用标准库）；根目录 `agentdocs.py` 只是转发的兼容入口
   - 模板：`assets/project/**.tmpl`（init 生成的骨架，占位符 `{{name}}` `{{today}}` `{{tool}}`）
