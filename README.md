@@ -59,6 +59,8 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 
 在项目里用副本：`python .agents/agentdocs/agentdocs.py context | check | snapshot -m 说明 | log [路径] | restore 路径 [版本] | install-hooks [--only claude,antigravity,codex,git] | harnesses`。`context` 打印 STATE.md + 实时 git 信息（分支、最近提交、未提交改动、STATE 是否过时），给没有 SessionStart hook 的工具开工时用。`check` 只扫描受管文档（不扫外部抓取/数据目录），并支持在 `INDEX.md` 接近 40 行时通过 `archive*.md` 或子目录 `INDEX.md` 登记下级文档。
 
+**私有仓库让文档随代码提交**：`track-docs on` 写一个标记文件 `.agents/agentdocs/track-docs`（随主仓库提交，云端克隆也认得），从 `.gitignore` 去掉文档路径（`/.agentdocs.git/`、`/.claude/settings.local.json`、`/.claude/worktrees/` 仍不提交），把 AGENTS.md §3 那条规则换成「文档随私有仓库提交，转公开前必须先审查」；pre-commit 和 `check` 改为只拦这几个本地私有文件，`sync` 会保持该模式。`track-docs off` 恢复默认并 `git rm --cached` 文档，但历史提交里仍有，公开前要重写历史或另建干净仓库。`track-docs status` 查看当前模式。
+
 **改了本体之后**：跑测试，`install-skill` 更新各 harness 里的技能包，再对每个用到它的项目 `sync`。改版本号时同步改 `SKILL.md` 的 `metadata.version`（有测试盯着）。
 
 ## 谁在守规则
@@ -70,7 +72,7 @@ python <skill>/scripts/agentdocs.py -C 项目根目录 sync                 # �
 | harness `claude` | Claude Code | SessionStart 注入 STATE.md + 最近决策 + git 实况（STATE 过时会报警）；PreToolUse 对"不带 offset/limit 整份 Read 超过 300 行的受管文档"每个会话每份先拦一次，拦截理由里直接给章节目录、要求把相关节都读到；再 Read 一次整份就放行（正确性优先：拿不准时宁可整份读）。代码文件不管；Stop 校验，不通过就拦下让它修，通过就快照；会话改了代码而 `docs/state/` 没动时提醒一次 |
 | harness `antigravity` | Antigravity（含 agy CLI） | 同上（读文件工具是 `read_file` / `view_file`） |
 | harness `codex` | Codex CLI / IDE | 同上，写在 `.codex/hooks.json`：SessionStart 注入（不截断）；PreToolUse:Bash 解析 shell 命令，`cat` / `Get-Content` 等整份读大文档时同样先拦一次（带 `-TotalCount` / `head` / `sed -n` / `rg` 之类的放行）；Stop 校验 + 快照 + 提醒。**Codex 只在受信任项目里加载项目 hook，且每个 hook 要在 `/hooks` 里信任一次**，命令变了要重新信任；工具只读 `~/.codex/config.toml` 提醒，不替你写信任 |
-| harness `git` | **任何**会 commit 的工具和人 | pre-commit 拒绝文档入主仓库；校验通过就快照 |
+| harness `git` | **任何**会 commit 的工具和人 | pre-commit 拒绝文档入主仓库（`track-docs on` 时只拒绝本地私有文件）；校验通过就快照 |
 | `.agentdocs.git` | 全部 | 被谁改坏都能 `restore` |
 
 ## 设计取舍（参考了哪些同类项目）

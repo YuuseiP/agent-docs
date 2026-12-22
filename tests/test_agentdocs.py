@@ -118,6 +118,60 @@ class Project(unittest.TestCase):
         sh(["git", "commit", "-qm", "change"], self.root)
         self.assertNotIn("主仓库提交时快照", self.doc_log())
 
+    # ---------------------------------------------------------------- track-docs（私有仓库：文档随主仓库提交）
+    def test_track_docs_on_commits_docs(self):
+        self.tool("track-docs", "on")
+        self.assertIn("on", self.tool("track-docs", "status").stdout)
+        gi = (self.root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        for line in ["/AGENTS.md", "/docs/", "/.claude/", "/.agents/"]:
+            self.assertNotIn(line, gi)
+        for line in ["/.agentdocs.git/", "/.claude/settings.local.json", "/.claude/worktrees/"]:
+            self.assertIn(line, gi)
+        agents = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("文档随私有仓库提交", agents)
+        self.assertIn("转公开前必须先停下审查", agents)
+        self.assertNotIn("文档不进主 git 仓库", agents)
+        sh(["git", "add", "-A"], self.root)
+        sh(["git", "commit", "-qm", "docs in"], self.root)
+        tracked = self.main_tracked()
+        for f in ["AGENTS.md", "docs/state/STATE.md", ".agents/agentdocs/agentdocs.py",
+                  ".agents/agentdocs/track-docs", ".claude/settings.json"]:
+            self.assertIn(f, tracked)
+        self.assertFalse(any(t.startswith(".agentdocs.git") for t in tracked))
+        self.assertEqual(self.tool("check").returncode, 0)
+        self.assertIn("主仓库提交时快照", self.doc_log())
+
+    def test_track_docs_on_still_rejects_private_files(self):
+        self.tool("track-docs", "on")
+        (self.root / ".claude" / "settings.local.json").write_text("{}\n", encoding="utf-8")
+        sh(["git", "add", "-f", ".claude/settings.local.json"], self.root)
+        r = sh(["git", "commit", "-qm", "x"], self.root, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("settings.local.json", r.stdout + r.stderr)
+
+    def test_track_docs_sync_keeps_mode(self):
+        self.tool("track-docs", "on")
+        sh([sys.executable, str(TOOL), "-C", str(self.root), "sync"], self.root)
+        gi = (self.root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("/AGENTS.md", gi)
+        self.assertIn("文档随私有仓库提交", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_track_docs_off_restores_default(self):
+        self.tool("track-docs", "on")
+        sh(["git", "add", "-A"], self.root)
+        sh(["git", "commit", "-qm", "docs in"], self.root)
+        out = self.tool("track-docs", "off").stdout
+        self.assertIn("历史提交里仍有", out)
+        self.assertFalse((self.root / ".agents" / "agentdocs" / "track-docs").exists())
+        gi = (self.root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        for line in ["/AGENTS.md", "/docs/", "/.claude/", "/.agentdocs.git/"]:
+            self.assertIn(line, gi)
+        self.assertNotIn("# agent-docs：track-docs on，文档随私有仓库提交；以下仍不提交", gi)
+        self.assertIn("文档不进主 git 仓库", (self.root / "AGENTS.md").read_text(encoding="utf-8"))
+        sh(["git", "commit", "-qm", "docs out"], self.root)
+        self.assertFalse(any(t.startswith(("AGENTS.md", "docs/", ".agents/", ".claude/")) for t in self.main_tracked()))
+        self.assertEqual(self.tool("check").returncode, 0)
+
     # ---------------------------------------------------------------- Claude Code
     def test_claude_session_start(self):
         out = self.tool("hook", "claude", "session-start", input="{}").stdout

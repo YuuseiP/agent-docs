@@ -3,15 +3,18 @@
 只用标准库，Python 3.9+，单文件：会被原样复制到每个项目的 .agents/agentdocs/agentdocs.py。
 本体放在技能包 agent-docs-init/ 里（SKILL.md + scripts/agentdocs.py + assets/project/ 模板），
 这个技能包可以整体装进任何支持 Agent Skills（SKILL.md）的 harness。
-文档（AGENTS.md / CLAUDE.md / GEMINI.md / docs/ / .agents/ / 各 harness 的配置）不进主 git 仓库，
+文档（AGENTS.md / CLAUDE.md / GEMINI.md / docs/ / .agents/ / 各 harness 的配置）默认不进主 git 仓库，
 由项目根目录下独立的本地仓库 .agentdocs.git 做版本快照，不推送到任何远端。
+私有仓库可以 track-docs on：文档随主仓库一起提交（云端会话也读得到），.agentdocs.git 照常快照；
+转公开前先 track-docs off，再把文档从主仓库历史里清掉。
 
 在项目里（用副本）：
   context                    打印开工上下文：STATE.md + 最近决策 + 实时 git 信息（没有 SessionStart hook 的工具开工时跑）
   toc [路径] [--depth N]      不带路径：文档地图；带路径：章节目录 + 行号（Markdown 按标题，代码按定义）
   find 关键词 [路径]           在文档里搜，按所在章节归组，告诉你该读哪一节
   show 路径 [节]              只打印一节（章节号 / 标题关键词 / L起-止），附面包屑、导语和同级节
-  check                      校验：死链 / 未登记 / 行数上限 / 主仓库不得跟踪文档
+  check                      校验：死链 / 未登记 / 行数上限 / 主仓库不得跟踪文档（track-docs on 时改为不得跟踪本地私有文件）
+  track-docs on|off|status   私有仓库让文档随主仓库提交（on），或恢复默认的不进主仓库（off）
   snapshot [-m 说明]          校验通过后把文档提交到 .agentdocs.git（无变化则跳过）
   log [路径]                  查看快照历史
   restore 路径 [版本]          从快照恢复（默认最近一次正常快照）；恢复前先把当前内容存一版
@@ -70,6 +73,23 @@ CORE_IGNORE = ["/AGENTS.md", "/CLAUDE.md", "/GEMINI.md", "/docs/", "/.agents/", 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 SKIP_DIRS = {".git", ".agentdocs.git", "node_modules", ".venv", "venv", "worktrees"}
 LIMITS = {"AGENTS.md": 80, "docs/state/STATE.md": 60}
+
+# track-docs on：标记文件随主仓库提交，所以云端克隆下来的副本也知道自己是"文档进主仓库"模式
+TRACK_MARK_REL = ".agents/agentdocs/track-docs"
+# 模式切换时，这些行仍然不进主仓库：本地文档仓库、个人权限设置、Claude Code 的 worktree
+TRACKED_IGNORE = ["/.agentdocs.git/", "/.claude/settings.local.json", "/.claude/worktrees/"]
+UNTRACKED_IGNORE_HEADER = "# agent-docs：给 agent 读的文档不进主仓库（版本在 .agentdocs.git）"
+TRACKED_IGNORE_HEADER = "# agent-docs：track-docs on，文档随私有仓库提交；以下仍不提交"
+RULE_UNTRACKED_PREFIX = "- **文档不进主 git 仓库**"
+RULE_TRACKED_PREFIX = "- **文档随私有仓库提交**"
+RULE_UNTRACKED = (RULE_UNTRACKED_PREFIX + "：AGENTS.md、CLAUDE.md、GEMINI.md、`docs/`、`.agents/`、`.claude/` 已在 .gitignore 中，"
+                  "不要 `git add -f`；主仓库 pre-commit 会拒绝。文档的版本由本地仓库 `.agentdocs.git` 管（不推送），"
+                  f"误改了用 `python {TOOL_REL} restore 路径`")
+RULE_TRACKED = (RULE_TRACKED_PREFIX + "（track-docs on）：本仓库是 GitHub **私有**仓库，AGENTS.md、CLAUDE.md、GEMINI.md、"
+                "`docs/`、`.agents/`、`.claude/` 随代码一起提交，`.env`、密钥、`.claude/settings.local.json`、`.agentdocs.git/` 永远不提交；"
+                f"本地另有 `.agentdocs.git` 快照，误改了用 `python {TOOL_REL} restore 路径`。**转公开前必须先停下审查**："
+                f"`python {TOOL_REL} track-docs off`，把这些文档从主仓库**全部历史**里清掉，再查密钥、个人信息、大文件和第三方内容，"
+                "审查结果经用户确认后才能改可见性或推送到公开仓库")
 INDEX_LIMIT = 40
 
 
@@ -148,6 +168,18 @@ def ignore_lines() -> list[str]:
 
 def is_managed(rel: str) -> bool:
     return any(rel == p or rel.startswith(p + "/") for p in managed())
+
+
+def docs_tracked(root: Path) -> bool:
+    """track-docs on：文档随主仓库提交（只用于私有仓库）。"""
+    return (root / TRACK_MARK_REL).is_file()
+
+
+def tracked_private(root: Path) -> list[str]:
+    """track-docs on 时也绝不能进主仓库的文件，若已被跟踪就列出来。"""
+    pats = [l.strip("/") for l in TRACKED_IGNORE]
+    out = run(["git", "ls-files", "--", *pats], root).stdout.split()
+    return out
 
 
 def hook_command(prefix: str, harness: str, event: str) -> str:
@@ -588,6 +620,9 @@ def pre_read_reason(root: Path, sid: str, file_path: str, who: str = "claude") -
 
 def rejected_staged(root: Path) -> list[str]:
     staged = run(["git", "diff", "--cached", "--name-only", "--diff-filter=d"], root).stdout.splitlines()
+    if docs_tracked(root):
+        private = [l.strip("/") for l in TRACKED_IGNORE]
+        return [s for s in staged if any(s == p or s.startswith(p + "/") for p in private)]
     return [s for s in staged if is_managed(s)]
 
 
@@ -905,6 +940,12 @@ class GitPreCommit(Harness):
             return 2
         bad = rejected_staged(root)
         if bad:
+            if docs_tracked(root):
+                print("agent-docs：这些本地私有文件不进主仓库（track-docs on 也一样），以下文件被拒绝提交：")
+                for b in bad:
+                    print("  - " + b)
+                print("处理：git restore --staged -- " + " ".join(bad))
+                return 1
             print("agent-docs：受管文档不进主仓库，以下文件被拒绝提交：")
             for b in bad:
                 print("  - " + b)
@@ -1010,7 +1051,12 @@ def check(root: Path) -> list[str]:
         elif (n := len(p.read_text(encoding="utf-8").splitlines())) > limit:
             errors.append(f"超长：{rel} {n} 行 > {limit}")
 
-    if (root / ".git").exists():
+    if (root / ".git").exists() and docs_tracked(root):
+        private = tracked_private(root)
+        if private:
+            errors.append("主仓库跟踪了本地私有文件（track-docs on 也不能提交）：" + ", ".join(private[:5])
+                          + f" → 在主仓库执行 git rm -r --cached -- {' '.join(private[:5])}")
+    elif (root / ".git").exists():
         tracked = run(["git", "ls-files", "--", *managed()], root).stdout.split()
         if tracked:
             errors.append("主仓库仍跟踪受管文档（文档不进主 git）：" + ", ".join(tracked[:5])
@@ -1103,12 +1149,90 @@ def render(text: str, **kw: str) -> str:
 def ensure_gitignore(root: Path) -> None:
     gi = root / ".gitignore"
     text = gi.read_text(encoding="utf-8") if gi.exists() else ""
-    missing = [l for l in ignore_lines() if l not in text.splitlines()]
+    tracked = docs_tracked(root)
+    wanted = TRACKED_IGNORE if tracked else ignore_lines()
+    missing = [l for l in wanted if l not in text.splitlines()]
     if missing:
+        header = TRACKED_IGNORE_HEADER if tracked else UNTRACKED_IGNORE_HEADER
         block = ("\n" if text and not text.endswith("\n") else "") + \
-                "\n# agent-docs：给 agent 读的文档不进主仓库（版本在 .agentdocs.git）\n" + "\n".join(missing) + "\n"
+                "\n" + header + "\n" + "\n".join(missing) + "\n"
         write_text(gi, text + block)
         print(".gitignore：加入 " + " ".join(missing))
+
+
+def strip_doc_ignores(root: Path) -> list[str]:
+    """track-docs on：从 .gitignore 去掉 agent-docs 加的文档忽略行（TRACKED_IGNORE 里的保留）。"""
+    gi = root / ".gitignore"
+    if not gi.exists():
+        return []
+    drop = {l for l in ignore_lines() if l not in TRACKED_IGNORE} | {UNTRACKED_IGNORE_HEADER}
+    lines = gi.read_text(encoding="utf-8").splitlines()
+    kept = [l for l in lines if l.strip() not in drop]
+    removed = [l for l in lines if l.strip() in drop and not l.startswith("#")]
+    if removed:
+        out = re.sub(r"\n{3,}", "\n\n", "\n".join(kept).strip("\n") + "\n")
+        write_text(gi, out if out.strip() else "")
+    return removed
+
+
+def strip_tracked_header(root: Path) -> None:
+    gi = root / ".gitignore"
+    if gi.exists():
+        lines = gi.read_text(encoding="utf-8").splitlines()
+        if TRACKED_IGNORE_HEADER in lines:
+            write_text(gi, "\n".join(l for l in lines if l != TRACKED_IGNORE_HEADER).rstrip("\n") + "\n")
+
+
+def swap_rule(root: Path, old_prefix: str, new_line: str) -> bool:
+    """把 AGENTS.md §3 里关于"文档进不进主仓库"的那一行换成新模式的写法。"""
+    p = root / "AGENTS.md"
+    if not p.exists():
+        return False
+    lines = p.read_text(encoding="utf-8").splitlines()
+    hit = [i for i, l in enumerate(lines) if l.startswith(old_prefix)]
+    if not hit:
+        return False
+    for i in hit:
+        lines[i] = new_line
+    write_text(p, "\n".join(lines) + "\n")
+    return True
+
+
+def track_docs(root: Path, mode: str) -> int:
+    on = docs_tracked(root)
+    if mode == "status":
+        print("track-docs on：文档随主仓库提交（只用于私有仓库）" if on else "track-docs off：文档不进主仓库（默认）")
+        return 0
+    if mode == "on":
+        write_text(root / TRACK_MARK_REL,
+                   "本项目的 agent 文档随主仓库提交（agent-docs track-docs on）。只用于 GitHub 私有仓库。\n"
+                   "转公开前：先运行 python .agents/agentdocs/agentdocs.py track-docs off，\n"
+                   "再把 AGENTS.md、CLAUDE.md、GEMINI.md、docs/、.agents/、.claude/ 从主仓库全部历史里清掉，\n"
+                   "并审查密钥、个人信息、大文件和第三方内容，经用户确认后才能公开。\n")
+        removed = strip_doc_ignores(root)
+        ensure_gitignore(root)
+        if removed:
+            print(".gitignore：去掉 " + " ".join(removed))
+        if swap_rule(root, RULE_UNTRACKED_PREFIX, RULE_TRACKED):
+            print("AGENTS.md：规则改为「文档随私有仓库提交，转公开前必须先审查」")
+        elif not any(l.startswith(RULE_TRACKED_PREFIX) for l in
+                     ((root / "AGENTS.md").read_text(encoding="utf-8").splitlines() if (root / "AGENTS.md").exists() else [])):
+            print("AGENTS.md：没找到「文档不进主 git 仓库」那一行，请手动在 §3 加上：\n  " + RULE_TRACKED)
+        print("已开启 track-docs：文档可以随主仓库提交。这个仓库只能是私有的；转公开前先 track-docs off 并清理历史")
+        return 0
+    # off
+    mark = root / TRACK_MARK_REL
+    if mark.exists():
+        mark.unlink()
+    strip_tracked_header(root)
+    ensure_gitignore(root)
+    untrack_managed(root)
+    if swap_rule(root, RULE_TRACKED_PREFIX, RULE_UNTRACKED):
+        print("AGENTS.md：规则改回「文档不进主 git 仓库」")
+    print("已关闭 track-docs：文档不再进主仓库。注意：主仓库的历史提交里仍有这些文档，"
+          "公开前要重写历史（如 git filter-repo --invert-paths --path AGENTS.md --path CLAUDE.md --path GEMINI.md "
+          "--path docs --path .agents --path .claude），或另建一个干净的仓库")
+    return 0
 
 
 def copy_tool(root: Path) -> None:
@@ -1131,7 +1255,7 @@ def copy_tool(root: Path) -> None:
 
 
 def untrack_managed(root: Path) -> None:
-    if not (root / ".git").exists():
+    if not (root / ".git").exists() or docs_tracked(root):
         return
     if not run(["git", "ls-files", "--", *managed()], root).stdout.strip():
         return
@@ -1253,6 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--to", help="逗号分隔的目标，或 all；默认 " + ",".join(DEFAULT_SKILL_TARGETS))
     p.add_argument("--dir", action="append", default=[], help="额外的技能目录（可重复），装到 <目录>/" + SKILL_NAME)
     p.add_argument("--list", action="store_true", help="列出可选目标")
+    p = sub.add_parser("track-docs"); p.add_argument("mode", choices=["on", "off", "status"])
     sub.add_parser("version")
     # 0.1 版装的 hooks 用的旧命令；sync 之后就不再用，留着免得没升级的项目报错
     for c in ["hook-session-start", "hook-stop", "pre-commit"]:
@@ -1338,6 +1463,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("不认识的目标：" + ", ".join(unknown) + "；可选：" + ", ".join(SKILL_TARGETS) + "，或用 --dir")
                 return 2
         return install_skill(targets, a.dir)
+    if a.cmd == "track-docs":
+        return track_docs(root, a.mode)
     if a.cmd == "version":
         print(VERSION)
         return 0
