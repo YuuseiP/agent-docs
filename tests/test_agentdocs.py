@@ -1078,6 +1078,7 @@ class HooksOff(ProjectCase):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.installed(), [])            # 快照坏了也要能关掉 hooks
         self.assertTrue(all((self.root / f).exists() for f in self.HANDOFF))
+        self.assertIn("没有全部关掉", r.stdout)
 
     def test_hand_removed_hooks_stay_removed_on_sync(self):
         """用户手动删过（配置留成 {}，或只剩自己的内容）：升级时不能悄悄装回来。"""
@@ -1177,7 +1178,7 @@ class DocRepo(ProjectCase):
         self.edit_state()
         lock = self.gd / "index.lock"
         lock.write_text("", encoding="utf-8")
-        timer = threading.Timer(0.8, lock.unlink)
+        timer = threading.Timer(1.5, lock.unlink)
         timer.start()
         try:
             self.assertIn("已快照", self.tool("snapshot").stdout)
@@ -1335,6 +1336,13 @@ class Skill(unittest.TestCase):
         self.assertIn("something-else", (foreign / "SKILL.md").read_text(encoding="utf-8"))
         self.assertFalse((self.home / ".claude").exists())  # 只给 --dir 时不装默认目标
 
+    def test_mistyped_root_is_not_created(self):
+        for cmd in ("init", "sync", "check"):
+            r = self.run_tool(TOOL, "-C", str(self.tmp / "写错了"), cmd, check=False)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("没有这个目录", r.stdout)
+        self.assertFalse((self.tmp / "写错了").exists())
+
     def test_unknown_target(self):
         self.assertEqual(self.run_tool(TOOL, "install-skill", "--to", "nope", check=False).returncode, 2)
 
@@ -1370,7 +1378,7 @@ class Skill(unittest.TestCase):
             os.symlink(lib, link, target_is_directory=True)
         r = self.run_tool(TOOL, "install-skill", "--dir", str(linked_dir))
         self.assertEqual(r.returncode, 0)
-        self.assertTrue(link.is_symlink() or (hasattr(link, "is_junction") and link.is_junction()))
+        self.assertTrue(link.is_symlink() or getattr(os.lstat(link), "st_reparse_tag", 0))   # 链接还在（is_junction 要 3.12）
         self.assertTrue((lib / "scripts" / "agentdocs.py").exists())
         version = re.search(r'^VERSION = "([^"]+)"', TOOL.read_text(encoding="utf-8"), re.M).group(1)
         self.assertEqual(self.run_tool(lib / "scripts" / "agentdocs.py", "version").stdout.strip(), version)

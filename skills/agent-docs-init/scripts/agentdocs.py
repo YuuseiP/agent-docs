@@ -51,7 +51,7 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import unquote
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 HERE = Path(__file__).resolve()
 TOOL_REL = ".agents/agentdocs/agentdocs.py"
 SKILL_NAME = "agent-docs-init"
@@ -117,9 +117,10 @@ _HOOK_VARS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_O
               "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR"}
 
 
-# 文档仓库不受用户全局配置影响：不跑全局 hook 目录里的 hook；输出一律 UTF-8（设了 GBK 时按前缀认快照会认错）
-_DOC_CONFIG = ["-c", "core.hooksPath=/dev/null", "-c", "i18n.commitEncoding=utf-8", "-c", "i18n.logOutputEncoding=utf-8",
-               "-c", "log.showSignature=false"]
+# 解析 git log 的输出时不受用户全局配置影响：一律 UTF-8（设了 GBK 时按说明认快照会认错），不混进签名信息
+LOG_CONFIG = ["-c", "i18n.logOutputEncoding=utf-8", "-c", "log.showSignature=false"]
+# 文档仓库还不跑全局 hook 目录里的 hook
+_DOC_CONFIG = [*LOG_CONFIG, "-c", "i18n.commitEncoding=utf-8", "-c", "core.hooksPath=/dev/null"]
 
 
 def clean_env() -> dict:
@@ -428,7 +429,7 @@ def git_facts(root: Path) -> str:
     branch = run(["git", "branch", "--show-current"], root).stdout.strip() or "（detached HEAD）"
     out = [f"- 分支 `{branch}`，最近提交（* = STATE.md 更新之后的）："]
     newer = 0
-    log = run(["git", "-c", "i18n.logOutputEncoding=utf-8", "-c", "log.showSignature=false", "log", "-200", "--format=%ct\t%h %ad %s", "--date=format:%Y-%m-%d %H:%M"], root)
+    log = run(["git", *LOG_CONFIG, "log", "-200", "--format=%ct\t%h %ad %s", "--date=format:%Y-%m-%d %H:%M"], root)
     for i, line in enumerate(log.stdout.splitlines()):
         ts, _, text = line.partition("\t")
         star = since is not None and ts.isdigit() and int(ts) > since
@@ -1028,7 +1029,7 @@ class Codex(HookTableHarness):
         """只读检查 Codex 的信任记录（不替用户写：那等于绕过它的安全审查）。"""
         cfg = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
         try:
-            text = cfg.read_text(encoding="utf-8")
+            text = read_doc(cfg)
         except OSError:
             text = ""
         keys = [f"{hp.resolve()}:{self.STATE_KEYS[e]}:{i}:0" for e, i in positions.items()]
@@ -1385,7 +1386,8 @@ def uninstall_hooks(root: Path, only: list[str] | None, handoff: bool) -> int:
     fix_wording(root, bool({"claude", "antigravity"} & set(names)), handoff)
     if saved:
         guard(root, "uninstall-hooks")   # 收尾快照；文档本来就有问题时不快照，也不算卸载失败
-    print("已关闭，sync 不会再装回来；新开的会话起生效。要装回：install-hooks [--only 名字]")
+    print("已关闭，sync 不会再装回来；新开的会话起生效。要装回：install-hooks [--only 名字]" if ok
+          else "没有全部关掉：按上面的说明处理后再跑一次")
     return 0 if ok else 1
 
 
@@ -1952,6 +1954,9 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_parser(c)
     a = ap.parse_args(argv)
     root = Path(a.root).resolve() if a.root else default_root()
+    if not root.is_dir():   # 写错路径时别顺手建出一个新目录来
+        print(f"没有这个目录：{root}")
+        return 2
 
     if a.cmd == "hook-session-start":
         a.cmd, a.harness, a.event = "hook", "claude", "session-start"
