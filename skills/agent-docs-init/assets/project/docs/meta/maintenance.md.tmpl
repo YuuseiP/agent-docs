@@ -1,11 +1,11 @@
 # 文档维护协议
 
-> 版本：v3 · {{today}} · 上级：[INDEX.md](INDEX.md) · 由 AGENTS.md 的收尾协议触发
+> 版本：v4 · {{today}} · 上级：[INDEX.md](INDEX.md) · 由 AGENTS.md 的收尾协议触发
 
 ## 1. 什么时候触发
 
 阶段性任务完成；用户说"暂停 / 先到这 / 下次继续"；用户确认或推翻了决策；上下文快满之前。
-Claude Code 里，会话改了代码而 `docs/state/` 没动时，回合结束会提醒一次；不是收尾就直接结束，不必硬写。
+装了 hooks 的工具里，会话改了代码而 `docs/state/` 没动时，回合结束会提醒一次；不是收尾就直接结束，不必硬写。
 
 ## 2. 判断表：发生了什么 → 写到哪
 
@@ -32,5 +32,5 @@ Claude Code 里，会话改了代码而 `docs/state/` 没动时，回合结束�
 
 ## 5. 版本与恢复
 
-文档不进主 git，由 `.agentdocs.git` 快照：Claude Code / Antigravity 每回合结束自动快照，主仓库每次 commit 也会快照，其他工具在收尾时手动 snapshot。
+文档另有本地仓库 `.agentdocs.git` 做快照（进不进主 git 见 AGENTS.md §3）：装了 hooks 的工具每回合结束自动快照，主仓库每次 commit 也会快照，没装 hooks 的在收尾时手动 snapshot。
 `python {{tool}} log 路径` 看历史，`restore 路径 [版本]` 恢复（恢复前会自动保存当前内容）。

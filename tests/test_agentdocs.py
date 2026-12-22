@@ -981,6 +981,157 @@ class PreCommit(ProjectCase):
         self.assertTrue(settings["hooks"]["Stop"][0]["hooks"][0]["command"].startswith('python "'))
 
 
+class HooksOff(ProjectCase):
+    """关闭与移除：hooks 和 handoff 技能要删得干净，只删自己的，之后 sync 不能又装回来。"""
+    DIRNAME = "我的 项目"
+    CONFIGS = [".claude/settings.json", ".agents/hooks.json", ".codex/hooks.json"]
+    HANDOFF = [".agents/skills/handoff/SKILL.md", ".claude/skills/handoff/SKILL.md"]
+
+    def setUp(self):
+        super().setUp()
+        self.tool("install-hooks", "--only", "codex")     # 没装 Codex 的机器上 init 不会装它
+        self.pc = self.root / ".git" / "hooks" / "pre-commit"
+
+    def installed(self):
+        out = [c for c in self.CONFIGS if (self.root / c).exists() and "agentdocs.py" in (self.root / c).read_text(encoding="utf-8")]
+        return out + ["pre-commit"] * self.pc.exists()
+
+    def test_uninstall_all_and_sync_keeps_it_off(self):
+        self.assertEqual(self.installed(), self.CONFIGS + ["pre-commit"])
+        for _ in range(2):     # 重复执行也没事
+            r = self.tool("uninstall-hooks", "--handoff")
+            self.assertNotIn("可能还在说", r.stdout)       # 新模板的说法卸载后仍然成立，不用人改
+            for f in self.CONFIGS + self.HANDOFF:
+                self.assertFalse((self.root / f).exists(), f)
+            self.assertFalse(self.pc.exists())
+            self.assertFalse((self.root / ".codex").exists())       # 不留空目录
+            self.assertFalse((self.root / ".claude").exists())
+        self.assertNotIn("handoff", (self.root / "CLAUDE.md").read_text(encoding="utf-8"))
+        out = self.sync().stdout
+        self.assertIn("已用 uninstall-hooks 关掉", out)
+        sh([sys.executable, str(TOOL), "-C", str(self.root), "init", "--name", "demo"], self.root)
+        self.assertEqual(self.installed(), [])
+        self.assertFalse(any((self.root / f).exists() for f in self.HANDOFF))
+        self.assertEqual(self.tool("check").returncode, 0)            # 文档体系本身照常用
+        with open(self.root / "docs" / "state" / "STATE.md", "a", encoding="utf-8") as f:
+            f.write("x\n")
+        self.assertIn("已快照", self.tool("snapshot").stdout)
+
+    def test_install_hooks_turns_them_back_on(self):
+        self.tool("uninstall-hooks")
+        self.tool("install-hooks", "--only", "claude")
+        self.sync()
+        self.assertEqual(self.installed(), [".claude/settings.json"])
+        self.tool("install-hooks", "--only", "antigravity,codex,git")
+        self.assertEqual(self.installed(), self.CONFIGS + ["pre-commit"])
+        self.assertFalse((self.root / ".agents" / "agentdocs" / "disabled").exists())
+
+    def test_only_selected(self):
+        self.tool("uninstall-hooks", "--only", "claude,git")
+        self.assertEqual(self.installed(), [".agents/hooks.json", ".codex/hooks.json"])
+        self.assertTrue(all((self.root / f).exists() for f in self.HANDOFF))
+        self.sync()
+        self.assertEqual(self.installed(), [".agents/hooks.json", ".codex/hooks.json"])
+        self.assertEqual(self.tool("uninstall-hooks", "--only", "nope", check=False).returncode, 2)
+
+    def test_keeps_everything_that_is_not_ours(self):
+        mine = {"type": "command", "command": "echo mine"}
+        sp, cp, hp = (self.root / c for c in (self.CONFIGS[0], self.CONFIGS[2], self.CONFIGS[1]))
+        for p in (sp, cp):
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["hooks"]["Stop"][0]["hooks"].append(mine)                  # 和我们的在同一组里
+            d["hooks"]["PostToolUse"] = [{"matcher": "Edit", "hooks": [mine]}]
+            d["model"] = "x"
+            p.write_text(json.dumps(d), encoding="utf-8")
+        d = json.loads(hp.read_text(encoding="utf-8"))
+        d["my-lint"] = {"Stop": [mine]}
+        hp.write_text(json.dumps(d), encoding="utf-8")
+        script = "#!/bin/sh\necho lint\npython .agents/agentdocs/agentdocs.py hook git pre-commit || exit 1\n"
+        self.pc.write_text(script, encoding="utf-8", newline="\n")
+        skill = self.root / self.HANDOFF[1]
+        skill.write_text("---\nname: handoff\n---\n我自己的\n", encoding="utf-8")
+        (self.root / ".agents/skills/handoff/notes.md").write_text("我的笔记\n", encoding="utf-8")
+        out = self.tool("uninstall-hooks", "--handoff").stdout
+        left = {"hooks": {"Stop": [{"hooks": [mine]}], "PostToolUse": [{"matcher": "Edit", "hooks": [mine]}]}, "model": "x"}
+        for p in (sp, cp):
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), left)
+        self.assertEqual(json.loads(hp.read_text(encoding="utf-8")), {"my-lint": {"Stop": [mine]}})
+        self.assertEqual(self.pc.read_text(encoding="utf-8"), script)
+        self.assertIn("请手动删掉", out)
+        self.assertIn("不是 agent-docs 生成的，没动", out)
+        self.assertIn("我自己的", skill.read_text(encoding="utf-8"))
+        self.assertTrue((self.root / ".agents/skills/handoff/notes.md").exists())
+
+    def test_handoff_can_be_recovered(self):
+        p = self.root / self.HANDOFF[0]
+        p.write_text(p.read_text(encoding="utf-8") + "\n我加的一步\n", encoding="utf-8")
+        text = p.read_text(encoding="utf-8")
+        out = self.tool("uninstall-hooks", "--only", "claude", "--handoff").stdout
+        self.assertFalse(p.exists())
+        args = re.search(r"要找回：(restore \.agents/\S+ \w+)）", out).group(1).split()
+        self.tool(*args)
+        self.assertEqual(p.read_text(encoding="utf-8"), text)
+
+    def test_handoff_is_kept_when_it_cannot_be_saved(self):
+        (self.root / ".agentdocs.git" / "HEAD").write_bytes(b"\0" * 20)
+        r = self.tool("uninstall-hooks", "--handoff", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.installed(), [])            # 快照坏了也要能关掉 hooks
+        self.assertTrue(all((self.root / f).exists() for f in self.HANDOFF))
+
+    def test_hand_removed_hooks_stay_removed_on_sync(self):
+        """用户手动删过（配置留成 {}，或只剩自己的内容）：升级时不能悄悄装回来。"""
+        for c in self.CONFIGS:
+            (self.root / c).write_text("{}\n", encoding="utf-8")
+        for f in self.HANDOFF:
+            (self.root / f).unlink()
+        self.pc.unlink()
+        for _ in range(2):
+            out = self.sync().stdout
+            self.assertEqual(out.count("被手动删过"), 3)
+            self.assertEqual(self.installed(), ["pre-commit"])       # .git/hooks 不随克隆走，缺了就补
+            self.assertFalse(any((self.root / f).exists() for f in self.HANDOFF))
+        for c in self.CONFIGS:
+            self.assertEqual((self.root / c).read_text(encoding="utf-8"), "{}\n")
+
+    def test_old_wording_is_corrected(self):
+        """0.4 / 0.5 生成的 AGENTS.md 写着"会自动注入"，卸掉 hooks 后照着做就会漏读 STATE。"""
+        agents, meta = self.root / "AGENTS.md", self.root / "docs" / "meta" / "maintenance.md"
+        old_step = ("Claude Code / Antigravity 开会话时自动注入 [STATE.md](docs/state/STATE.md)（含「目标与总体规划」）、最近几条决策和实时 git 信息；"
+                    "**其他工具先跑** `python .agents/agentdocs/agentdocs.py context`")
+        fresh = agents.read_text(encoding="utf-8")
+        step = re.search(r"\*\*拿全局\*\*：(.*?)。标了", fresh).group(1)
+        old = fresh.replace(step, old_step) + "\n1. 读 STATE（Claude Code / Antigravity 会自动注入）\n2. 我写的：Claude 会自动注入一切\n"
+        agents.write_text(old.replace("\n", "\r\n"), encoding="utf-8", newline="")
+        meta.write_text(meta.read_text(encoding="utf-8").replace(
+            "装了 hooks 的工具每回合结束自动快照，主仓库每次 commit 也会快照，没装 hooks 的在收尾时手动 snapshot",
+            "Claude Code / Antigravity 每回合结束自动快照，主仓库每次 commit 也会快照，其他工具在收尾时手动 snapshot"), encoding="utf-8")
+        out = self.tool("uninstall-hooks").stdout
+        want = fresh + "\n1. 读 STATE\n2. 我写的：Claude 会自动注入一切\n"
+        self.assertEqual(agents.read_bytes().decode("utf-8"), want.replace("\n", "\r\n"))
+        self.assertIn("没装 hooks 的在收尾时手动 snapshot", meta.read_text(encoding="utf-8"))
+        self.assertRegex(out, r"AGENTS\.md:\d+  2\. 我写的")       # 认不准的只列出来
+        self.assertNotIn("AGENTS.md:1 ", out)
+
+    def test_setting_travels_with_tracked_docs(self):
+        self.tool("uninstall-hooks", "--only", "claude")
+        self.tool("track-docs", "on")
+        sh(["git", "add", "-A"], self.root)
+        sh(["git", "commit", "-qm", "docs in"], self.root)
+        clone = self.tmp / "clone"
+        sh(["git", "clone", "-q", str(self.root), str(clone)], self.tmp)
+        sh([sys.executable, str(TOOL), "-C", str(clone), "sync"], clone)
+        self.assertFalse((clone / ".claude" / "settings.json").exists())
+
+    def test_leftover_hooks_can_be_removed_after_tool_is_gone(self):
+        rmtree(self.root / ".agents")
+        rmtree(self.root / ".agentdocs.git")
+        sh([sys.executable, str(TOOL), "-C", str(self.root), "uninstall-hooks"], self.root)
+        self.assertEqual(self.installed(), [])
+        self.assertFalse((self.root / ".agents").exists())
+        self.assertFalse((self.root / ".agentdocs.git").exists())
+
+
 class DocRepo(ProjectCase):
     """.agentdocs.git 损坏、被占用、受用户 git 配置影响时：说清楚、不丢东西、不连累主仓库。"""
     DIRNAME = "我的 项目"

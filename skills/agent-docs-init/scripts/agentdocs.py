@@ -19,12 +19,14 @@
   log [路径]                  查看快照历史
   restore 路径 [版本]          从快照恢复（默认最近一次正常快照）；恢复前先把当前内容存一版
   install-hooks [--only a,b]  安装各 harness 的 hooks（默认装所有检测到的）
+  uninstall-hooks [--only a,b] [--handoff]
+                             移除 hooks（默认全部；--handoff 连 handoff 技能一起删），只删 agent-docs 自己的；之后 sync 不会装回来
   harnesses                  列出支持的 harness
   hook <harness> <事件>        供 hooks 调用（stdin 是 harness 传来的 JSON）
 
 只能用本体（技能包里的 scripts/agentdocs.py，旁边要有 assets/project/）：
   init [--name 项目名]        生成骨架 + 本地文档仓库 + hooks；已有文件不覆盖
-  sync                       把本体复制到项目、重装 hooks、补 .gitignore（升级用，幂等）
+  sync                       把本体复制到项目、重装 hooks（关掉过的不装）、补 .gitignore（升级用，幂等）
   install-skill [--to a,b|all] [--dir 目录]
                              把整个技能包装到各 harness 的用户级技能目录（默认 claude,agents；--list 看全部）
 
@@ -219,6 +221,14 @@ class Harness:
     def install(self, root: Path) -> str:
         raise NotImplementedError
 
+    def uninstall(self, root: Path) -> str:
+        """只删 agent-docs 自己的条目；没装过也不能出错。"""
+        raise NotImplementedError
+
+    def dropped(self, root: Path) -> bool:
+        """配置文件还在、里面却没有我们的条目 = 用户手动删过：sync 不能又装回去。"""
+        return False
+
     def handle(self, event: str, root: Path, payload: dict) -> int:
         raise NotImplementedError
 
@@ -276,6 +286,62 @@ def hooks_table(p: Path, data: dict) -> dict:
     if not isinstance(data["hooks"], dict):
         raise ConfigError(f"{p.parent.name}/{p.name} 里 hooks 的结构看不懂，没有改动它")
     return data["hooks"]
+
+
+def finish_uninstall(root: Path, p: Path, data: dict) -> str:
+    """写回去掉我们条目之后的配置；什么都不剩就连文件一起删，不留 {} 空壳。"""
+    rel = p.relative_to(root).as_posix()
+    if data:
+        save_config(p, data)
+        return f"已从 {rel} 移除，其余配置没动"
+    remove_file(root, p)
+    return f"已移除 {rel}（里面只有 agent-docs 的内容）"
+
+
+def remove_file(root: Path, p: Path) -> None:
+    """删文件，连同因此变空的上级目录（到项目根为止）。"""
+    p.unlink()
+    for d in p.parents:
+        if d == root:
+            break
+        try:
+            d.rmdir()   # 非空会报错，正好停下
+        except OSError:
+            break
+
+
+class HookTableHarness(Harness):
+    """Claude Code / Codex 共用的配置结构：{"hooks": {事件: [{"matcher":…, "hooks": [{"command":…}]}]}}。"""
+    config = ""
+
+    def _has_ours(self, root: Path) -> bool:
+        p = root / self.config
+        hooks = hooks_table(p, load_config(p))
+        return any(foreign_groups(p, hooks, e) != (hooks[e] or []) for e in hooks)
+
+    def dropped(self, root: Path) -> bool:
+        try:
+            return (root / self.config).exists() and not self._has_ours(root)
+        except ConfigError:
+            return False   # 读不懂的交给 install 去报
+
+    def uninstall(self, root: Path) -> str:
+        p = root / self.config
+        if not p.exists() or not self._has_ours(root):
+            return "没有装，跳过"
+        data = load_config(p)
+        hooks = hooks_table(p, data)
+        for event in list(hooks):
+            kept = foreign_groups(p, hooks, event)
+            if kept == (hooks[event] or []):
+                continue
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+        if not hooks:
+            del data["hooks"]
+        return finish_uninstall(root, p, data)
 
 
 HARNESSES: dict[str, Harness] = {}
@@ -827,8 +893,9 @@ def rejected_staged(root: Path) -> list[str]:
 # ---------------------------------------------------------------- Claude Code
 
 @register
-class ClaudeCode(Harness):
+class ClaudeCode(HookTableHarness):
     name = "claude"
+    config = ".claude/settings.json"
     summary = ("Claude Code：SessionStart 注入 STATE.md + 最近决策 + git 实况；PreToolUse 拦整份读大文档（回给章节目录）；"
                "Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒")
     managed = [".claude/skills", ".claude/settings.json"]
@@ -839,7 +906,7 @@ class ClaudeCode(Harness):
               "Stop": ("stop", "agent-docs 检查文档", None)}
 
     def install(self, root: Path) -> str:
-        sp = root / ".claude" / "settings.json"
+        sp = root / self.config
         settings = load_config(sp)
         hooks = hooks_table(sp, settings)
         for event, (sub, msg, matcher) in self.EVENTS.items():
@@ -924,8 +991,9 @@ def shell_whole_reads(command: str) -> list[str]:
 
 
 @register
-class Codex(Harness):
+class Codex(HookTableHarness):
     name = "codex"
+    config = ".codex/hooks.json"
     summary = ("Codex：SessionStart 注入 STATE.md + 最近决策 + git 实况；PreToolUse:Bash 拦 shell 整份读大文档（回给章节目录）；"
                "Stop 校验（不通过就拦下）、快照、每会话一次收尾提醒。首次需在 Codex 里用 /hooks 信任")
     managed = [".codex/hooks.json"]
@@ -940,7 +1008,7 @@ class Codex(Harness):
         return (root / ".codex").exists() or shutil.which("codex") is not None or (Path.home() / ".codex").exists()
 
     def install(self, root: Path) -> str:
-        hp = root / ".codex" / "hooks.json"
+        hp = root / self.config
         data = load_config(hp)
         hooks = hooks_table(hp, data)
         # 命令写项目根的绝对路径：hook 的工作目录是会话 cwd（可能是子目录），且各家 shell 都认带引号的绝对路径。
@@ -1029,6 +1097,20 @@ class Antigravity(Harness):
         hooks[self.HOOK_NAME] = block
         save_config(hp, hooks)
         return ".agents/hooks.json（SessionStart、PreToolUse:read_file、Stop）"
+
+    def dropped(self, root: Path) -> bool:
+        hp = root / ".agents" / "hooks.json"
+        try:
+            return hp.exists() and self.HOOK_NAME not in load_config(hp)
+        except ConfigError:
+            return False
+
+    def uninstall(self, root: Path) -> str:
+        hp = root / ".agents" / "hooks.json"
+        hooks = load_config(hp)
+        if hooks.pop(self.HOOK_NAME, None) is None:
+            return "没有装，跳过"
+        return finish_uninstall(root, hp, hooks)
 
     @staticmethod
     def _is_continuation(root: Path, sid: str, payload: dict) -> bool:
@@ -1153,6 +1235,16 @@ echo "agent-docs：找不到 Python 3.9+，这次提交没有检查文档" >&2
         pc.chmod(0o755)
         return ".git/hooks/pre-commit"
 
+    def uninstall(self, root: Path) -> str:
+        pc, custom = self._file(root)
+        state = self._state(pc) if pc else "none"
+        if state == "mixed" or (custom and state == "ours"):
+            return f"{pc} 是你自己的脚本，请手动删掉里面调用 {TOOL_REL} 的那一行"
+        if state != "ours":
+            return "没有装，跳过"
+        pc.unlink()
+        return "已移除 .git/hooks/pre-commit"
+
     def handle(self, event: str, root: Path, payload: dict) -> int:
         if event != "pre-commit":
             print(f"git：未知事件 {event}", file=sys.stderr)
@@ -1177,21 +1269,124 @@ echo "agent-docs：找不到 Python 3.9+，这次提交没有检查文档" >&2
         return 0
 
 
-def install_hooks(root: Path, only: list[str] | None = None) -> bool:
-    """返回是否全部装上；某个工具的配置读不懂只跳过它，不影响其他的。"""
-    ok = True
+# 关掉了什么记在这个文件里（一行一个：harness 名，或 handoff），sync / 重跑 init 照着跳过；和文档一起快照、随 track-docs 提交
+DISABLED_REL = ".agents/agentdocs/disabled"
+HANDOFF = "handoff"
+# 两份 handoff 技能，和用来确认"这份是 agent-docs 生成的"的字样（用户可能有自己的同名技能）
+HANDOFF_FILES = {".agents/skills/handoff/SKILL.md": TOOL_REL, ".claude/skills/handoff/SKILL.md": ".agents/skills/handoff/SKILL.md"}
+
+
+def disabled(root: Path) -> set[str]:
+    return {bare(l) for l in raw_lines(read_raw(root / DISABLED_REL)) if bare(l) and not l.startswith("#")}
+
+
+def set_disabled(root: Path, names: set[str]) -> None:
+    p = root / DISABLED_REL
+    if names == disabled(root):
+        return
+    if names:
+        write_text(p, "# 用 uninstall-hooks 关掉的，sync 不会装回来；要装回：install-hooks --only 名字\n" + "\n".join(sorted(names)) + "\n")
+    else:
+        p.unlink()
+
+
+def install_hooks(root: Path, only: list[str] | None = None, keep_off: bool = False) -> bool:
+    """keep_off（sync 用）：关掉过的、用户手动删过的不装回来；用户直接跑 install-hooks 就是要装。
+    返回是否全部装上；某个工具的配置读不懂只跳过它，不影响其他的。"""
+    ok, off = True, disabled(root)
     for name, h in HARNESSES.items():
         if only is not None and name not in only:
+            continue
+        if keep_off and (name in off or h.dropped(root)):
+            why = "已用 uninstall-hooks 关掉" if name in off else "配置里的 agent-docs 条目被手动删过"
+            print(f"[{name}] {why}，跳过（要装回：install-hooks --only {name}）")
             continue
         if only is None and not h.detect(root):
             print(f"[{name}] 未检测到，跳过")
             continue
         try:
             print(f"[{name}] {h.install(root)}")
+            off.discard(name)
         except ConfigError as e:
             ok = False
             print(f"[{name}] {e}")
+    set_disabled(root, off)
     return ok
+
+
+# 开工第一步的写法：有没有 hooks 都成立。AGENTS.md 模板用的就是它
+CONTEXT_STEP = (f"上下文里已有「agent-docs 自动注入」的内容就直接用，没有就**先跑** `python {TOOL_REL} context`："
+                "给出 [STATE.md](docs/state/STATE.md)（含「目标与总体规划」）、最近几条决策和实时 git 信息")
+SNAPSHOT_NOTE = "装了 hooks 的工具每回合结束自动快照，主仓库每次 commit 也会快照，没装 hooks 的在收尾时手动 snapshot"
+# 旧版模板里只有装着 hooks 才成立的原话 → 换成什么。用户改写过的不动，只列出来
+STALE_WORDING = [
+    ("Claude Code / Antigravity 开会话时自动注入 [STATE.md](docs/state/STATE.md)（含「目标与总体规划」）、最近几条决策和实时 git 信息；"
+     f"**其他工具先跑** `python {TOOL_REL} context`", CONTEXT_STEP),
+    ("（Claude Code / Antigravity 会自动注入）", ""),
+    ("（Claude Code 会自动注入）", ""),
+    ("Claude Code / Antigravity 每回合结束自动快照，主仓库每次 commit 也会快照，其他工具在收尾时手动 snapshot", SNAPSHOT_NOTE),
+]
+HANDOFF_LINE = "- 收尾可用项目技能 `handoff`"
+
+
+def fix_wording(root: Path, hooks: bool, handoff: bool) -> None:
+    """卸掉之后，把 AGENTS.md 等入口里不再成立的话改对；认不准的列出行号，请用户改。"""
+    left = []
+    for rel in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/meta/maintenance.md"):
+        p = root / rel
+        text = new = read_raw(p)
+        if hooks:
+            for old, now in STALE_WORDING:
+                new = new.replace(old, now)
+        if handoff:
+            new = "".join(l for l in raw_lines(new) if bare(l) != HANDOFF_LINE)
+        if new != text:
+            write_raw(p, new)
+            print(f"{rel}：改掉了卸载后不再成立的说法")
+        claim = "|".join([r"(?:Claude|Codex|Antigravity).*自动(?:注入|快照)"] * hooks + [r"\bhandoff\b"] * handoff)
+        left += [f"{rel}:{n}  {bare(l)[:80]}" for n, l in enumerate(raw_lines(new), 1) if claim and re.search(claim, l)]
+    if left:
+        print("这几行可能还在说已经卸掉的东西，请看一眼：\n  " + "\n  ".join(left))
+
+
+def uninstall_hooks(root: Path, only: list[str] | None, handoff: bool) -> int:
+    saved = ""
+    if (root / ".agentdocs.git").exists():
+        try:
+            commit(root, f"uninstall-hooks {AUTO_SAVE}")
+            saved = dgit(root, "rev-parse", "--short", "HEAD").stdout.strip()
+        except SnapshotError as e:
+            print(e)
+    ok, off = True, disabled(root)
+    names = [n for n in HARNESSES if only is None or n in only]
+    for name in names:
+        try:
+            print(f"[{name}] {HARNESSES[name].uninstall(root)}")
+            off.add(name)
+        except ConfigError as e:
+            ok = False
+            print(f"[{name}] {e}")
+    if handoff:
+        off.add(HANDOFF)
+        for rel, mark in HANDOFF_FILES.items():
+            p = root / rel
+            if not p.exists():
+                continue
+            if mark not in read_doc(p):
+                print(f"[handoff] {rel} 不是 agent-docs 生成的，没动")
+            elif not saved:
+                ok = False
+                print(f"[handoff] 没有快照兜底，没删 {rel}；修好快照再跑一次，或自己删")
+            else:
+                remove_file(root, p)
+                print(f"[handoff] 已删除 {rel}（要找回：restore {rel} {saved}）")
+    if (root / DISABLED_REL).parent.is_dir():   # 工具已经被整个删掉的项目，不再给它留文件
+        set_disabled(root, off)
+    fix_wording(root, bool({"claude", "antigravity"} & set(names)), handoff)
+    if saved:
+        guard(root, "uninstall-hooks")   # 收尾快照；文档本来就有问题时不快照，也不算卸载失败
+    print("已关闭，sync 不会再装回来；新开的会话起生效。要装回：install-hooks [--only 名字]")
+    return 0 if ok else 1
 
 
 # ================================================================ check
@@ -1612,9 +1807,12 @@ def init(root: Path, name: str) -> int:
     if not require_home("init"):
         return 1
     today = date.today().isoformat()
+    again, off = (root / TOOL_REL).exists(), disabled(root)
     for src in sorted(TEMPLATES.rglob("*.tmpl")):
         rel = src.relative_to(TEMPLATES).as_posix()[:-len(".tmpl")]
         p = root / rel
+        if HANDOFF in off and rel in HANDOFF_FILES:
+            continue
         if p.exists():
             print(f"已存在，跳过：{rel}")
             continue
@@ -1627,7 +1825,7 @@ def init(root: Path, name: str) -> int:
         ensure_docrepo(root)   # 就算下面的校验没过、没有第一次快照，仓库也要先建好
     except SnapshotError as e:
         print(e)
-    install_hooks(root)
+    install_hooks(root, keep_off=again)
     return snapshot(root, f"init {today}")
 
 
@@ -1640,7 +1838,7 @@ def sync(root: Path) -> int:
     copy_tool(root)
     ensure_gitignore(root)
     untrack_managed(root)
-    install_hooks(root)
+    install_hooks(root, keep_off=True)
     return snapshot(root, f"sync agent-docs {VERSION}")
 
 
@@ -1738,6 +1936,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("log"); p.add_argument("path", nargs="?")
     p = sub.add_parser("restore"); p.add_argument("path"); p.add_argument("rev", nargs="?")
     p = sub.add_parser("install-hooks"); p.add_argument("--only", help="逗号分隔，如 claude,antigravity,git")
+    p = sub.add_parser("uninstall-hooks"); p.add_argument("--only", help="逗号分隔，同 install-hooks；默认全部")
+    p.add_argument("--handoff", action="store_true", help="连 handoff 技能一起删")
     sub.add_parser("harnesses")
     p = sub.add_parser("hook"); p.add_argument("harness"); p.add_argument("event")
     sub.add_parser("sync")
@@ -1788,12 +1988,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if r.returncode == 0 else 1
     if a.cmd == "restore":
         return restore(root, a.path, a.rev)
-    if a.cmd == "install-hooks":
+    if a.cmd in ("install-hooks", "uninstall-hooks"):
         only = [s.strip() for s in a.only.split(",")] if a.only else None
         unknown = [s for s in only or [] if s not in HARNESSES]
         if unknown:
             print("不认识的 harness：" + ", ".join(unknown) + "；可选：" + ", ".join(HARNESSES))
             return 2
+        if a.cmd == "uninstall-hooks":
+            return uninstall_hooks(root, only, a.handoff)
         return 0 if install_hooks(root, only) else 1
     if a.cmd == "harnesses":
         for name, h in HARNESSES.items():
