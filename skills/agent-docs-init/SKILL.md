@@ -1,6 +1,7 @@
 ---
 name: agent-docs-init
 description: 给一个新项目（或还没有 AGENTS.md 文档体系的项目）初始化 agent 分级文档体系：AGENTS.md 路由、docs/state 状态、维护协议、handoff 技能、本地文档仓库 .agentdocs.git 与 hooks；也用于把已有项目升级到新版 agent-docs、让私有仓库的文档随代码提交、关闭或移除它的 hooks。用户说"初始化文档体系 / agent 文档 / 像别的项目那样的 agent 文档 / 升级 agent-docs / 关掉 agent-docs 的 hooks"时使用。
+license: MIT
 compatibility: 需要 Python 3.9+ 和 git；任何支持 Agent Skills（SKILL.md）的 harness 都能用。
 metadata:
   version: "0.6.0"

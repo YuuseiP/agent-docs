@@ -121,3 +121,5 @@ Codex 要先信任项目，再在 `/hooks` 里信任这些 hook。
 ---
 
 用着顺手的话，点个 Star，让更多人的 agent 别再失忆。
+
+许可证：[MIT](LICENSE)

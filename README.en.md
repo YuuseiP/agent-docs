@@ -105,3 +105,5 @@ In Codex, trust the project first, then trust the hooks in `/hooks`.
 ---
 
 If it helps, a star helps other people find it.
+
+License: [MIT](LICENSE)
